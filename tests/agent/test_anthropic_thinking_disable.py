@@ -59,7 +59,8 @@ class TestThinkingOffIsSentExplicitly:
         assert kwargs["thinking"] == {"type": "disabled"}
         assert "output_config" not in kwargs
 
-    @pytest.mark.parametrize("model", ["anthropic/claude-fable-5", "claude-opus-5-5", "anthropic/claude-opus-5.5"])
+    @pytest.mark.parametrize("model", ["anthropic/claude-fable-5", "claude-opus-5-5", "anthropic/claude-opus-5.5",
+                                       "claude-fable-5-2"])
     def test_mandatory_thinking_models_keep_the_omission(self, model: str) -> None:
         """Fable and Opus 5.5 answer a disable with HTTP 400, so don't send one."""
         kwargs = _kwargs(model, {"enabled": False})
