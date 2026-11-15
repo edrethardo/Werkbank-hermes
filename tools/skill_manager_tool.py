@@ -769,6 +769,10 @@ def skill_manage(
     session_id: str = None, operations=None) -> str:
     """Dispatch to the action handler -> JSON string. ``operations`` (atomic batch shape,
     see _skill_manage_batch) overrides the flat fields."""
+    # fork: werkbank (WB-1541) — admins only; subagents/workers/cron report under ## Gelernt
+    from tools import skill_manager_admin as _admin
+    if (refused := _admin.refusal()) is not None:
+        return json.dumps(refused, ensure_ascii=False)
     if operations is not None:
         return _skill_manage_batch(
             operations, default_name=name or None, task_id=task_id, session_id=session_id)
@@ -797,6 +801,10 @@ def skill_manage(
         # Audit ledger (tracker #79686 P3): capture the pre-mutation state of the skill directory so every
         # mutation — any actor — lands in the append-only JSONL ledger with before/after blobs.
         _ledger_before = None
+        _pre_path = None  # fork: werkbank (WB-1541) — a delete commits the dir it removed
+        with suppress(Exception):
+            _found = _find_skill(name)
+            _pre_path = _found["path"] if _found else None
         with suppress(Exception):
             from tools import skill_ledger as _ledger
             _pre = _find_skill(name)
@@ -811,7 +819,21 @@ def skill_manage(
             _record_success(
                 action, name, result, file_path=file_path, absorbed_into=absorbed_into,
                 task_id=task_id, session_id=session_id, ledger_before=_ledger_before)
+            _git_commit_change(action, name, result, _pre_path, session_id)  # fork: werkbank (WB-1541)
     return json.dumps(result, ensure_ascii=False)
+
+
+def _git_commit_change(action, name, result, pre_path, session_id) -> None:
+    """fork: werkbank (WB-1541) — one git commit per skill change in a git skills root."""
+    try:
+        from tools import skill_git
+        post = _find_skill(name)
+        skill_dir = post["path"] if post else pre_path
+        outcome = skill_git.record(Path(name).name, skill_dir, action, session_id)
+    except Exception as exc:  # noqa: BLE001 — never fail the write that already landed
+        outcome = {"error": f"git-Commit im Skill-Ordner fehlgeschlagen: {exc}"}
+    if outcome:
+        result["git_commit"] = outcome
 
 
 # --- OpenAI Function-Calling Schema -------------------------------------------

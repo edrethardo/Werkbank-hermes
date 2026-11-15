@@ -265,6 +265,11 @@ def _skill_manage_batch(operations, default_name: str = None, task_id: str = Non
         results = []
         rollback_failed = False
         token = _smt._skill_gate_bypass.set(True)
+        # fork: werkbank (WB-1541) — per-op git commits wait; ONE commit after success
+        from tools import skill_git as _skill_git
+        _git_ctx = _skill_git.deferred()
+        _git_pending = _git_ctx.__enter__()
+        _git_result = None
         try:
             for i, op in enumerate(operations):
                 raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
@@ -292,7 +297,10 @@ def _skill_manage_batch(operations, default_name: str = None, task_id: str = Non
                 # compact success row otherwise hides them and the model never sees a finding.
                 entry.update({k: parsed[k] for k in _ADVISORY_KEYS if parsed.get(k) is not None})
                 results.append(entry)
+            if _git_pending:
+                _git_result = _skill_git.commit(list(_git_pending), session_id)
         finally:
+            _git_ctx.__exit__(None, None, None)
             _smt._skill_gate_bypass.reset(token)
             if rollback_failed:
                 # Keep the snapshots so the operator can still recover by hand.
@@ -303,6 +311,7 @@ def _skill_manage_batch(operations, default_name: str = None, task_id: str = Non
     # stray non-UTF-8 bytes. Pinning UTF-8 with replacement keeps skill_view deterministic across platforms
     # — falling back to the machine locale (cp1252/GBK) would make the same skill render differently per
     # host (see PR #51701).
-    return json.dumps(
-        {"success": True, "operations_applied": len(results), "results": results},
-        ensure_ascii=False)
+    out = {"success": True, "operations_applied": len(results), "results": results}
+    if _git_result:
+        out["git_commit"] = _git_result
+    return json.dumps(out, ensure_ascii=False)
