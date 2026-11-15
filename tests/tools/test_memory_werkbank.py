@@ -153,7 +153,9 @@ def test_batch_alle_als_vorschlag(werkbank):
     res = json.loads(memory_tool(target="memory", store=store, operations=[
         {"action": "add", "content": "Eins."}, {"action": "remove", "old_text": "Repos"}]))
     assert res["success"] is True
-    assert [a[0:2] for a in aufrufe()] == [["fakt", "Eins."], ["fakt", "Hermes memory remove"]]
+    assert [[a[0], a[-1]] for a in aufrufe()] == [["fakt", "Eins."],
+                                                  ["fakt", "Hermes memory remove"]]
+    assert [a[-2] for a in aufrufe()] == ["--", "--"]
     assert dateien() == vorher
 
 
