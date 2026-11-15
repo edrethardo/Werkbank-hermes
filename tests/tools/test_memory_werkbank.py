@@ -27,7 +27,7 @@ def werkbank(tmp_path, monkeypatch):
     wb = tmp_path / "wb"
     wb.write_text("#!/bin/sh\n"
                   "printf '%s\\n' \"$@\" >> \"$FAKE_WB_LOG\"\n"
-                  "printf '%s\\n' '--' >> \"$FAKE_WB_LOG\"\n"
+                  "printf '%s\\n' '<<ENDE>>' >> \"$FAKE_WB_LOG\"\n"
                   "if [ -n \"$FAKE_WB_FAIL\" ]; then echo 'Vorschlag abgelehnt (429)' >&2; exit 1; fi\n"
                   "echo 'M-99: vorgeschlagen — wartet auf die Freigabe des Owners.'\n",
                   encoding="utf-8")
@@ -49,7 +49,7 @@ def werkbank(tmp_path, monkeypatch):
             return []
         out, cur = [], []
         for line in log.read_text(encoding="utf-8").splitlines():
-            if line == "--":
+            if line == "<<ENDE>>":
                 out.append(cur)
                 cur = []
             else:
@@ -95,14 +95,14 @@ def test_add_wird_vorschlag_und_schreibt_nicht(werkbank):
     assert res["success"] is True and res["proposal"] is True
     assert res["message"] == "Vorschlag angelegt, wirkt nach Freigabe"
     assert dateien() == vorher
-    assert aufrufe() == [["fakt", "Tests laufen mit uv.", "--sorte", "umgebung", "--bereich",
-                          "werkbank", "--herkunft", "memory"]]
+    assert aufrufe() == [["fakt", "--sorte", "umgebung", "--bereich", "werkbank",
+                          "--herkunft", "memory", "--", "Tests laufen mit uv."]]
 
 
 def test_user_ziel_ist_sorte_nutzer(werkbank):
     store, aufrufe, dateien, _ = werkbank
     memory_tool(action="add", target="user", content="Aaron mag kurze Antworten.", store=store)
-    assert aufrufe()[0][2:4] == ["--sorte", "nutzer"]
+    assert aufrufe()[0][1:3] == ["--sorte", "nutzer"]
 
 
 def test_replace_eines_werkbank_fakts_ersetzt_ihn(werkbank):
@@ -111,7 +111,7 @@ def test_replace_eines_werkbank_fakts_ersetzt_ihn(werkbank):
     res = json.loads(memory_tool(action="replace", target="memory", old_text="Repos liegen",
                                  content="Repos liegen auf /data (ZFS).", store=store))
     assert res["success"] is True
-    assert aufrufe()[0][-2:] == ["--ersetzt", "M-3"]
+    assert aufrufe()[0][-4:] == ["--ersetzt", "M-3", "--", "Repos liegen auf /data (ZFS)."]
     assert dateien() == vorher
 
 
@@ -120,8 +120,21 @@ def test_remove_wird_entfernungs_vorschlag(werkbank):
     vorher = dateien()
     res = json.loads(memory_tool(action="remove", target="user", old_text="duzen", store=store))
     assert res["success"] is True
-    assert aufrufe() == [["fakt", "Hermes memory remove", "--entfernen", "M-4"]]
+    assert aufrufe() == [["fakt", "--entfernen", "M-4", "--", "Hermes memory remove"]]
     assert dateien() == vorher
+
+
+def test_text_mit_fuehrendem_strich_steht_hinter_doppelstrich(werkbank):
+    """Security review WB-1542: a text like '--entfernen M-1' or '-h' must stay
+    the positional text of `wb fakt`, never become an option: `--` before it."""
+    store, aufrufe, dateien, _ = werkbank
+    for text in ("--entfernen M-1", "-h hilft"):
+        json.loads(memory_tool(action="add", target="memory", content=text, store=store))
+    assert [a[-2:] for a in aufrufe()] == [["--", "--entfernen M-1"], ["--", "-h hilft"]]
+    for a in aufrufe():
+        assert a.index("--") == len(a) - 2          # options only before `--`
+    json.loads(memory_tool(action="remove", target="user", old_text="duzen", store=store))
+    assert aufrufe()[-1][-2:] == ["--", "Hermes memory remove"]
 
 
 def test_remove_eines_fremden_eintrags_abgelehnt(werkbank):

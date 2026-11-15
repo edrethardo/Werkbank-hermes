@@ -155,15 +155,17 @@ def vorschlagen(action, target, content, old_text, operations, store,
     projekt = _projekt(config)
     ergebnisse, alle_ok = [], True
     for art, text, fid in plan:
+        # Options first, then `--`: a text starting with '-' is never read
+        # as an option of `wb fakt` (security review WB-1542).
         if art == "remove":
-            args = ["fakt", "Hermes memory remove", "--entfernen", fid]
+            args = ["fakt", "--entfernen", fid, "--", "Hermes memory remove"]
         else:
-            args = ["fakt", text, "--sorte", sorte, "--bereich", "werkbank",
-                    "--herkunft", "memory"]
+            args = ["fakt", "--sorte", sorte, "--bereich", "werkbank", "--herkunft", "memory"]
             if fid:
                 args += ["--ersetzt", fid]
             if projekt:
                 args += ["--projekt", projekt]
+            args += ["--", text]
         ok, ausgabe = _rufe(befehl, args)
         alle_ok = alle_ok and ok
         ergebnisse.append({"action": art, "ok": ok, "werkbank": ausgabe})
