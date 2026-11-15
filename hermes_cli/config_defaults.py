@@ -1336,6 +1336,13 @@ DEFAULT_CONFIG = {
         "write_approval": False,
         "memory_char_limit": 2200,   # ~800 tokens at 2.75 chars/token
         "user_char_limit": 1375,     # ~500 tokens at 2.75 chars/token
+        # fork: werkbank (WB-1542) — MEMORY.md/USER.md are generated from the Werkbank fact
+        # list. Switch on AND `werkbank_wb` (path of bin/wb, or $WERKBANK_WB) set: the memory
+        # tool's add/replace/remove only PROPOSE (an owner to-do via `wb fakt`). Unconfigured
+        # or off: the old direct writes. `werkbank_projekt` = project name for proposals.
+        "werkbank_vorschlag": True,
+        "werkbank_wb": "",
+        "werkbank_projekt": "",
         # Periodic built-in memory review; 0 when an external provider auto-extracts.
         "nudge_interval": 10,
         # External memory provider plugin (empty = built-in only); only ONE at a time: "holographic",

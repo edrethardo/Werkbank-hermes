@@ -250,6 +250,11 @@ def _memory_tool(action, target, content, old_text, new_text, operations, store)
     target_error = _memory_target_error(store, target)
     if target_error is not None:
         return "rejected", json.dumps(target_error)
+    # fork: werkbank (WB-1542) — MEMORY.md/USER.md are generated from the Werkbank's fact
+    # list; with the switch on (default) a write becomes a proposal, never a file write.
+    from tools import memory_werkbank
+    if memory_werkbank.aktiv():
+        return memory_werkbank.vorschlagen(action, target, content, old_text, operations, store)
     if operations:
         if not isinstance(operations, list):
             return _invalid("operations must be a list of {action, content?, old_text?} objects.")
