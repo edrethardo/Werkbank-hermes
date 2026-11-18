@@ -69,6 +69,8 @@ MAX_OFFEN_BYTES = 4 * 1024 ** 3    # announced bytes of videos not sent yet, all
 MIN_FREI = 1024 ** 3               # free disk that stays after every announced video is written
 POSTER_WAIT_S = 15.0               # how long ``finish`` waits for the poster
 POSTER_PX = 640
+POSTER_AS = 1536 * 1024 ** 2       # RLIMIT_AS of a poster ffmpeg (≈1.5 GB): a hostile video cannot eat the host
+SWEEP_S = 300                      # the periodic sweep (5 min)
 VIDEO_ENDUNGEN = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime"}
 VIDEO_ANGABEN = ("", "video/mp4", "video/quicktime", "video/x-m4v")    # what a browser may announce
 _QT_BRANDS = (b"qt  ",)
@@ -202,6 +204,33 @@ class Uploads:
         self._lock = threading.Lock()
         self._items: Dict[str, Dict[str, Any]] = {}        # id -> record (insertion order = age)
         self._bound: Dict[Tuple[str, str], List[str]] = {}  # (session_key, client_message_id) -> ids
+        self._sweeper: Optional[threading.Thread] = None   # WB-1574: periodic sweep (daemon thread)
+        self._halt = threading.Event()
+
+    # -- periodic sweep (WB-1574) ----------------------------------------------------------------
+    def start_sweeper(self, interval: float = SWEEP_S) -> None:
+        """Sweep now and then every *interval* seconds until :meth:`stop` — orphan piece files go
+        even when no new upload ever comes."""
+        if self._sweeper is not None and self._sweeper.is_alive():
+            return
+        self._halt = halt = threading.Event()
+
+        def loop() -> None:
+            while not halt.is_set():
+                try:
+                    self.sweep()
+                except Exception:                      # a sweep must never end the timer
+                    pass
+                halt.wait(interval)
+
+        self._sweeper = threading.Thread(target=loop, name="werkbank-uploads-sweep", daemon=True)
+        self._sweeper.start()
+
+    def stop(self) -> None:
+        self._halt.set()
+        thread, self._sweeper = self._sweeper, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(5)
 
     @staticmethod
     def public(rec: Dict[str, Any]) -> Dict[str, Any]:
@@ -325,6 +354,16 @@ class Uploads:
             if length != want:
                 raise UploadError(400, "bad length", "Das Stück hat nicht die angekündigte Länge.")
             path = rec["path"]
+            rec["schreibend"] = rec.get("schreibend", 0) + 1     # ``finish`` waits for this to end
+            rec["touched"] = self.clock()
+        try:
+            return self._write_piece(session_key, upload_id, rec, path, index, reader, want, n)
+        finally:
+            with self._lock:
+                rec["schreibend"] = max(0, rec.get("schreibend", 0) - 1)
+
+    def _write_piece(self, session_key: str, upload_id: str, rec: Dict[str, Any], path: str, index: int,
+                     reader: Any, want: int, n: int) -> Dict[str, Any]:
         try:
             fd = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
         except OSError:
@@ -363,6 +402,8 @@ class Uploads:
             rec = self._pending(session_key, upload_id)
             if not rec.get("teil"):
                 return self.public(rec)                # a repeated finish (its answer got lost)
+            if rec.get("schreibend", 0) > 0:
+                raise UploadError(409, "writing", "Es sind noch Stücke unterwegs — gleich nochmal versuchen.")
             n = self._pieces(rec["size"])
             missing = [i for i in range(n) if i not in rec["chunks"]]
             if missing:
@@ -415,9 +456,9 @@ class Uploads:
 
         def job() -> None:
             try:
-                ok = werk.ffmpeg(["-ss", "0.5"] + base, out, fmt="mjpeg", timeout=60)
+                ok = werk.ffmpeg(["-ss", "0.5"] + base, out, fmt="mjpeg", timeout=60, mem_bytes=POSTER_AS)
                 if not ok:
-                    ok = werk.ffmpeg(base, out, fmt="mjpeg", timeout=60)
+                    ok = werk.ffmpeg(base, out, fmt="mjpeg", timeout=60, mem_bytes=POSTER_AS)
                 if ok:
                     with self._lock:
                         if self._items.get(rec["id"]) is rec:
@@ -476,6 +517,8 @@ class Uploads:
             for upload_id, rec in list(self._items.items()):
                 age = now - rec["created"]
                 if rec.get("teil"):
+                    if rec.get("schreibend", 0) > 0:
+                        continue                         # a piece is being written right now
                     if now - rec["touched"] > PENDING_TTL_S or not os.path.exists(rec["path"]):
                         self._forget(upload_id, delete=True)
                 elif not rec["bound"] and age > OPEN_TTL_S:
@@ -487,7 +530,7 @@ class Uploads:
 
     def _sweep_orphans(self, known: set) -> None:
         folder = _cache_dir(self.home, DOCUMENT)
-        limit = time.time() - PENDING_TTL_S
+        limit = self.clock() - PENDING_TTL_S
         try:
             entries = list(os.scandir(folder))
         except OSError:

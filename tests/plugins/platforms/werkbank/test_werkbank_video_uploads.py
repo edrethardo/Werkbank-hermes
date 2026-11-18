@@ -240,7 +240,7 @@ def test_a_message_cannot_name_a_half_video(srv):
 
 def test_an_idle_half_upload_and_orphans_of_an_earlier_process_are_swept(tmp_path, small_pieces):
     from plugins.platforms.werkbank.uploads import Uploads
-    now = [1000.0]
+    now = [time.time()]
     store = Uploads(tmp_path, clock=lambda: now[0])
     rec = store.begin(KEY_SESSION, "a.mp4", 2 * PIECE, "video/mp4")
     part = Path(store.part_path(rec["id"]))
@@ -248,10 +248,11 @@ def test_an_idle_half_upload_and_orphans_of_an_earlier_process_are_swept(tmp_pat
     # a piece file a crashed gateway left behind, old enough
     orphan = part.parent / ".teil_aaaaaaaaaaaa.part"
     orphan.write_bytes(b"x")
-    old = time.time() - small_pieces.PENDING_TTL_S - 10
+    old = now[0] - small_pieces.PENDING_TTL_S - 10
     os.utime(orphan, (old, old))
     young = part.parent / ".teil_bbbbbbbbbbbb.part"
     young.write_bytes(b"x")
+    os.utime(young, (now[0] + 600, now[0] + 600))
     now[0] += small_pieces.PENDING_TTL_S + 1
     store.sweep()
     assert not part.exists() and not orphan.exists()
@@ -291,7 +292,7 @@ class _Werkstatt:
     def submit(self, job, prio=1):
         job()
 
-    def ffmpeg(self, args, out, *, fmt, timeout=None):
+    def ffmpeg(self, args, out, *, fmt, timeout=None, mem_bytes=None):
         self.calls.append((list(args), Path(out), fmt))
         Path(out).write_bytes(b"\xff\xd8\xff\xe0poster")
         os.chmod(out, 0o600)
@@ -360,3 +361,112 @@ def test_a_real_h264_or_hevc_video_gets_a_real_poster(tmp_path, codec, ext):
 def store_chunk():
     from plugins.platforms.werkbank import uploads
     return uploads.CHUNK
+
+
+# -- WB-1574 Nachbesserung ---------------------------------------------------------------------
+
+def test_finish_is_409_while_a_piece_is_still_being_written(tmp_path, small_pieces):
+    import threading
+    from plugins.platforms.werkbank.uploads import Uploads, UploadError
+    store = Uploads(tmp_path)
+    data = _video(MP4_HEAD, 2 * PIECE)
+    rec = store.begin(KEY_SESSION, "a.mp4", len(data), "video/mp4")
+    store.chunk(KEY_SESSION, rec["id"], 0, _Reader(data[:PIECE]), PIECE)
+    store.chunk(KEY_SESSION, rec["id"], 1, _Reader(data[PIECE:]), PIECE)
+    inside, release = threading.Event(), threading.Event()
+
+    class Slow(_Reader):
+        def read(self, n):
+            inside.set()
+            release.wait(10)
+            return super().read(n)
+
+    errors = []
+    worker = threading.Thread(target=lambda: errors.append(
+        store.chunk(KEY_SESSION, rec["id"], 1, Slow(data[PIECE:]), PIECE)))
+    worker.start()
+    try:
+        assert inside.wait(5)                              # the repeat passed the lock check and is writing
+        with pytest.raises(UploadError) as err:
+            store.finish(KEY_SESSION, rec["id"])
+        assert err.value.status == 409 and "unterwegs" in err.value.grund
+    finally:
+        release.set()
+        worker.join(10)
+    assert store.finish(KEY_SESSION, rec["id"])["size"] == len(data)   # after it ended, finish goes
+    with pytest.raises(UploadError) as err:
+        store.chunk(KEY_SESSION, rec["id"], 0, _Reader(data[:PIECE]), PIECE)
+    assert err.value.status == 409
+
+
+def test_a_timer_sweeps_orphans_without_any_new_upload(tmp_path, small_pieces):
+    from plugins.platforms.werkbank.uploads import Uploads
+    now = [time.time()]
+    store = Uploads(tmp_path, clock=lambda: now[0])
+    rec = store.begin(KEY_SESSION, "a.mp4", 2 * PIECE, "video/mp4")
+    part = Path(store.part_path(rec["id"]))
+    orphan = part.parent / ".teil_cccccccccccc.part"
+    orphan.write_bytes(b"x")
+    os.utime(orphan, (now[0], now[0]))
+    store.start_sweeper(interval=0.02)
+    try:
+        time.sleep(0.1)
+        assert part.exists() and orphan.exists()              # nothing is old yet
+        now[0] += small_pieces.PENDING_TTL_S + 1             # 30 min pass, no request comes
+        for _ in range(250):
+            if not part.exists() and not orphan.exists():
+                break
+            time.sleep(0.02)
+        assert not part.exists() and not orphan.exists()
+    finally:
+        store.stop()
+    assert store._sweeper is None
+
+
+def test_the_sweeper_stops_with_the_server(tmp_path):
+    from plugins.platforms.werkbank.uploads import Uploads
+    store = Uploads(tmp_path)
+    store.start_sweeper(interval=0.02)
+    thread = store._sweeper
+    assert thread is not None and thread.daemon and thread.is_alive()
+    store.stop()
+    assert not thread.is_alive()
+
+
+def test_the_poster_ffmpeg_runs_under_an_address_space_limit(tmp_path, monkeypatch):
+    import resource
+    from plugins.platforms.werkbank import medien, uploads
+    calls, limits = [], []
+
+    class Done:
+        returncode = 1
+
+    monkeypatch.setattr(medien.subprocess, "run", lambda cmd, **kw: calls.append(kw) or Done())
+    monkeypatch.setattr(resource, "setrlimit", lambda which, pair: limits.append((which, pair)))
+    werk = medien.Werkstatt(ffmpeg="/usr/bin/ffmpeg", ffprobe="/usr/bin/ffprobe", synchron=True)
+    args = ["-protocol_whitelist", "file", "-f", "mov", "-i", str(tmp_path / "v.mp4")]
+    werk.ffmpeg(args, tmp_path / "p.jpg", fmt="mjpeg", mem_bytes=uploads.POSTER_AS)
+    pre = calls[-1]["preexec_fn"]
+    assert callable(pre)
+    pre()
+    assert limits == [(resource.RLIMIT_AS, (uploads.POSTER_AS, uploads.POSTER_AS))]
+    assert 1024 ** 3 <= uploads.POSTER_AS <= 2 * 1024 ** 3
+    werk.ffmpeg(args, tmp_path / "q.jpg", fmt="mjpeg")                # no limit asked: none set
+    assert calls[-1].get("preexec_fn") is None
+
+
+def test_the_poster_job_asks_for_the_limit(tmp_path, small_pieces):
+    from plugins.platforms.werkbank import uploads
+    seen = []
+
+    class Werk(_Werkstatt):
+        def ffmpeg(self, args, out, *, fmt, timeout=None, mem_bytes=None):
+            seen.append(mem_bytes)
+            return super().ffmpeg(args, out, fmt=fmt, timeout=timeout)
+
+    store = uploads.Uploads(tmp_path, werkstatt=Werk())
+    data = _video(MP4_HEAD, PIECE)
+    rec = store.begin(KEY_SESSION, "a.mp4", len(data), "video/mp4")
+    store.chunk(KEY_SESSION, rec["id"], 0, _Reader(data), PIECE)
+    assert store.finish(KEY_SESSION, rec["id"])["poster"] is True
+    assert seen == [uploads.POSTER_AS]

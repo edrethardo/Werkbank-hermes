@@ -187,10 +187,14 @@ class WerkbankServer:
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="werkbank-plugin-http",
                                         daemon=True)
         self._thread.start()
+        if self.uploads is not None and callable(getattr(self.uploads, "start_sweeper", None)):
+            self.uploads.start_sweeper()          # WB-1574: orphan piece files go without a new upload
         return self
 
     def stop(self) -> None:
         self._closing.set()
+        if self.uploads is not None and callable(getattr(self.uploads, "stop", None)):
+            self.uploads.stop()
         self.buffers.close()
         httpd, self._httpd = self._httpd, None
         if httpd is not None:
