@@ -98,12 +98,13 @@ def _launch(ctx: Any, home: Path, settings, *, host: Any = None, port: Optional[
                              watermark=getattr(host, "row_watermark", None))
     mirror = bool(settings.mirror_to_telegram)
     ablage = ansichten.Ablage(home)                                         # WB-1471
+    werkstatt = medien.Werkstatt()          # WB-1574: ONE ffmpeg workshop for outbox versions and video posters
     try:
         srv = server.WerkbankServer(key, buffers, host, settings.port if port is None else port,
                                     mirror_enabled=lambda: mirror,
                                     mirror_name=getattr(settings, "mirror_name", ""),
-                                    uploads=uploads.Uploads(home),            # WB-1174
-                                    outbox=outbox.Outbox(home, werkstatt=medien.Werkstatt()),  # WB-1321
+                                    uploads=uploads.Uploads(home, werkstatt=werkstatt),  # WB-1174, WB-1574
+                                    outbox=outbox.Outbox(home, werkstatt=werkstatt),  # WB-1321
                                     snapshots=_snapshot_root(home),           # WB-1319
                                     ansichten=ablage).start()                 # WB-1471
     except OSError as exc:
