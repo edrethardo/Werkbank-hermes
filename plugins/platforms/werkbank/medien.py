@@ -39,6 +39,14 @@ def _which(name: str) -> Optional[str]:
     return shutil.which(name)
 
 
+def _limit_as(nbytes: int) -> Callable[[], None]:
+    """A ``preexec_fn`` that caps the child's address space (``RLIMIT_AS``) at *nbytes*."""
+    def setzen() -> None:
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS, (nbytes, nbytes))
+    return setzen
+
+
 def inputs_locked(args: List[str]) -> bool:
     """True when every ``-i`` of *args* comes right after ``-protocol_whitelist file -f <demuxer>``
     (and there is at least one)."""
@@ -145,17 +153,24 @@ class Werkstatt:
             return None
         return data if isinstance(data, dict) else None
 
-    def ffmpeg(self, args: List[str], out: Path, *, fmt: str, timeout: Optional[float] = None) -> bool:
+    def ffmpeg(self, args: List[str], out: Path, *, fmt: str, timeout: Optional[float] = None,
+               mem_bytes: Optional[int] = None) -> bool:
         """``ffmpeg -y -v error <args> -fs … -t … -f <fmt> <out>.part`` → renamed to *out* (0600) on
-        success. Refused (False, nothing run) unless every input is locked (:func:`inputs_locked`)."""
+        success. Refused (False, nothing run) unless every input is locked (:func:`inputs_locked`).
+        *mem_bytes* sets ``RLIMIT_AS`` of the child (WB-1574, video posters: untrusted input, one
+        frame needed; encodes of the outbox stay unlimited — a legitimate 4K encode needs more)."""
         if not self.ffmpeg_bin or not inputs_locked(args):
             return False
         part = out.with_name(out.name + ".part")
         cmd = self._prefix + [self.ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", THREADS,
                               *args, *self._limits(), "-f", fmt, str(part)]
         try:
+            extra: Dict[str, Any] = {}
+            if mem_bytes:
+                extra["preexec_fn"] = _limit_as(int(mem_bytes))
             done = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.PIPE, timeout=timeout or self.timeout, umask=0o077)
+                                  stderr=subprocess.PIPE, timeout=timeout or self.timeout, umask=0o077,
+                                  **extra)
             size = part.stat().st_size if part.is_file() else 0
             ok = done.returncode == 0 and 0 < size < self.max_bytes      # at the cap: -fs cut it
         except (OSError, subprocess.SubprocessError):

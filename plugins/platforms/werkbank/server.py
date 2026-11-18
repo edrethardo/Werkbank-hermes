@@ -187,10 +187,14 @@ class WerkbankServer:
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="werkbank-plugin-http",
                                         daemon=True)
         self._thread.start()
+        if self.uploads is not None and callable(getattr(self.uploads, "start_sweeper", None)):
+            self.uploads.start_sweeper()          # WB-1574: orphan piece files go without a new upload
         return self
 
     def stop(self) -> None:
         self._closing.set()
+        if self.uploads is not None and callable(getattr(self.uploads, "stop", None)):
+            self.uploads.stop()
         self.buffers.close()
         httpd, self._httpd = self._httpd, None
         if httpd is not None:
@@ -302,8 +306,8 @@ def _handler(app: WerkbankServer):
 
         def parse_request(self):
             ok = super().parse_request()
-            if ok and self.command != "POST":
-                self._in_time()                  # a POST body still runs under the deadline
+            if ok and self.command not in ("POST", "PUT"):
+                self._in_time()                  # a POST/PUT body still runs under the deadline
             return ok
 
         # -- answers --------------------------------------------------------------------------
@@ -533,6 +537,13 @@ def _handler(app: WerkbankServer):
             if found is None:
                 return self._refuse(404, "unknown upload", "Diesen Anhang gibt es (nicht mehr).")
             path, media_type, _name, kind = found
+            if media_type.startswith("video/"):
+                # WB-1574: a video (up to 1 GB) never goes back as bytes — its poster, if there is one
+                poster = app.uploads.preview(key, upload_id)
+                if poster is None:
+                    return self._refuse(404, "no preview", "Für dieses Video gibt es kein Vorschaubild.")
+                path, media_type = poster
+                kind = uploads_mod.IMAGE
             try:
                 with open(path, "rb") as handle:
                     data = handle.read(uploads_mod.MAX_FILE + 1)
@@ -716,6 +727,10 @@ def _handler(app: WerkbankServer):
                 return self._message(key, body)
             if what == ["uploads"]:
                 return self._upload(key, body)
+            if what == ["uploads", "begin"]:                # WB-1574: a video in pieces
+                return self._upload_begin(key, body)
+            if len(what) == 3 and what[0] == "uploads" and what[2] == "finish":
+                return self._upload_finish(key, urllib.parse.unquote(what[1]))
             if what == ["stop"]:
                 return self._stop(key)
             # WB-1319: the context editor (writes: owner + idle, checked by the plugin)
@@ -837,6 +852,73 @@ def _handler(app: WerkbankServer):
             logger.info("werkbank: attachment stored (%s, %d bytes)", rec["kind"], rec["size"])
             self._json(200, {"upload_id": rec["id"], "name": rec["name"], "type": rec["type"],
                              "size": rec["size"], "kind": rec["kind"]})
+
+        # -- WB-1574: a video in raw pieces ------------------------------------------------------
+        def _upload_begin(self, key: str, body: Dict[str, Any]):
+            if app.uploads is None:
+                return self._refuse(501, "not implemented", "Anhänge sind in diesem Hermes-Plugin nicht eingerichtet.")
+            try:
+                out = app.uploads.begin(key, body.get("name"), body.get("size"), body.get("type", ""))
+            except uploads_mod.UploadError as e:
+                return self._refuse(e.status, e.error, e.grund, **e.extra)
+            logger.info("werkbank: video announced (%d bytes, %d pieces)", out["size"], out["chunks"])
+            self._json(200, {"upload_id": out["id"], "name": out["name"], "size": out["size"],
+                             "chunk_size": out["chunk_size"], "chunks": out["chunks"]})
+
+        def _upload_finish(self, key: str, upload_id: str):
+            if app.uploads is None:
+                return self._refuse(501, "not implemented", "Anhänge sind in diesem Hermes-Plugin nicht eingerichtet.")
+            if not uploads_mod.ID_RE.fullmatch(upload_id or ""):
+                return self._refuse(400, "bad upload id", "Ungültige Anhang-ID.")
+            try:
+                rec = app.uploads.finish(key, upload_id)
+            except uploads_mod.UploadError as e:
+                return self._refuse(e.status, e.error, e.grund, **e.extra)
+            logger.info("werkbank: video stored (%d bytes, poster=%s)", rec["size"], rec.get("poster"))
+            self._json(200, {"upload_id": rec["id"], "name": rec["name"], "type": rec["type"],
+                             "size": rec["size"], "kind": rec["kind"], "poster": bool(rec.get("poster"))})
+
+        def do_PUT(self):  # noqa: N802
+            """WB-1574: ``PUT /v1/s/{key}/uploads/{id}/chunks/{index}`` — one raw piece of a video of
+            THIS session. The length is checked before a byte is read; the body runs under the header
+            deadline (the board sends a piece it already holds) and in the file-transfer quota."""
+            if not self._auth():
+                return
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if self.headers.get("Transfer-Encoding") or not raw_len.isascii() or not raw_len.isdigit():
+                self.close_connection = True
+                return self._refuse(411, "length required", "Content-Length ist Pflicht.")
+            length = int(raw_len)
+            if length > uploads_mod.CHUNK:
+                self.close_connection = True       # the body is never read
+                return self._refuse(413, "too large", "Das Stück ist zu groß.")
+            parts = urllib.parse.urlsplit(self.path).path.split("/")[1:]
+            if (len(parts) != 7 or parts[:2] != ["v1", "s"] or parts[3] != "uploads" or parts[5] != "chunks"):
+                self.close_connection = True
+                return self._refuse(404, "not found", "Unbekannter Pfad.")
+            upload_id = urllib.parse.unquote(parts[4])
+            if not uploads_mod.ID_RE.fullmatch(upload_id) or not re.fullmatch(r"\d{1,6}", parts[6]):
+                self.close_connection = True
+                return self._refuse(400, "bad upload id", "Ungültige Anhang-ID oder Stücknummer.")
+            key = self._session(parts)
+            if key is None:
+                self.close_connection = True
+                return
+            if app.uploads is None:
+                self.close_connection = True
+                return self._refuse(501, "not implemented", "Anhänge sind in diesem Hermes-Plugin nicht eingerichtet.")
+            if not app.take_file_transfer():
+                self.close_connection = True
+                return self._refuse(503, "busy", "Gerade laufen zu viele Übertragungen.")
+            try:
+                out = app.uploads.chunk(key, upload_id, int(parts[6]), self.rfile, length)
+            except uploads_mod.UploadError as e:
+                self.close_connection = True       # the body may be unread
+                return self._refuse(e.status, e.error, e.grund, **e.extra)
+            finally:
+                app.give_file_transfer()
+            self._in_time()
+            self._json(200, {"index": out["index"], "received": out["received"], "chunks": out["chunks"]})
 
         def _message(self, key: str, body: Dict[str, Any]):
             text = body.get("text")

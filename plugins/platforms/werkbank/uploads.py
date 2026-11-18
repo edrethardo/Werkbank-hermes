@@ -17,6 +17,16 @@ Anything else — SVG, executables, archives — is refused.
 
 The index (id → file, message → ids) lives in this process only: after a gateway restart a message
 shows its ``media_count`` again, nothing more. Unbound uploads go after ``OPEN_TTL_S``.
+
+WB-1574: videos (MP4/MOV, up to ``MAX_VIDEO``) come in raw pieces instead of base64: ``begin``
+announces name, size and type and creates an owner-only piece file ``.teil_<id>.part`` next to the
+documents; ``chunk`` writes ONE piece of exactly its length at its offset (any order, a repeat
+rewrites the same bytes); ``finish`` wants every piece and the announced size, then the ``ftyp`` box
+decides (``sniff_video``) and the piece file is renamed to ``doc_<id>_<name>`` — from then on it is
+an ordinary upload. ``discard`` and the sweep (``PENDING_TTL_S`` without a piece; orphan piece files
+of an earlier process by their age) delete the piece file. Open video bytes have a quota
+(``MAX_OFFEN_BYTES``) and the disk keeps ``MIN_FREI`` free. With a ``werkstatt`` (ffmpeg) a finished
+video gets a JPEG poster; the video itself is never served back.
 """
 
 from __future__ import annotations
@@ -25,6 +35,7 @@ import errno
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 import unicodedata
@@ -50,13 +61,32 @@ _OFFICE = {".docx": "application/vnd.openxmlformats-officedocument.wordprocessin
 _TEXT = {".txt": "text/plain", ".md": "text/markdown", ".csv": "text/csv", ".json": "application/json",
          ".log": "text/plain", ".yaml": "application/yaml", ".yml": "application/yaml"}
 
+# WB-1574: videos in pieces
+MAX_VIDEO = 1024 ** 3              # bytes of one video (1 GB)
+CHUNK = 8 * 1024 * 1024            # bytes of one piece (the last one is shorter)
+PENDING_TTL_S = 1800               # a half video without a new piece for this long goes
+MAX_OFFEN_BYTES = 4 * 1024 ** 3    # announced bytes of videos not sent yet, all sessions together
+MIN_FREI = 1024 ** 3               # free disk that stays after every announced video is written
+POSTER_WAIT_S = 15.0               # how long ``finish`` waits for the poster
+POSTER_PX = 640
+POSTER_AS = 1536 * 1024 ** 2       # RLIMIT_AS of a poster ffmpeg (≈1.5 GB): a hostile video cannot eat the host
+SWEEP_S = 300                      # the periodic sweep (5 min)
+VIDEO_ENDUNGEN = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime"}
+VIDEO_ANGABEN = ("", "video/mp4", "video/quicktime", "video/x-m4v")    # what a browser may announce
+_QT_BRANDS = (b"qt  ",)
+_MP4_BRANDS = (b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V ",
+               b"M4VH", b"M4VP", b"MSNV", b"dash", b"3gp4", b"3gp5", b"3gp6", b"hvc1", b"mmp4")
+_TEIL_RE = re.compile(r"\.teil_[0-9a-f]{12}\.part")
+_POSTER_RE = re.compile(r"\.poster_[0-9a-f]{12}\.jpg(\.part)?")
+
 
 class UploadError(Exception):
     """A refusal the board may show: HTTP status, short error code, German reason."""
 
-    def __init__(self, status: int, error: str, grund: str) -> None:
+    def __init__(self, status: int, error: str, grund: str, **extra: Any) -> None:
         super().__init__(grund)
         self.status, self.error, self.grund = status, error, grund
+        self.extra = extra
 
 
 def _ext(name: str) -> str:
@@ -89,6 +119,29 @@ def sniff(data: bytes, name: str = "") -> Optional[Tuple[str, str, str]]:
                 return None
         return DOCUMENT, _TEXT[ext], ext
     return None
+
+
+def sniff_video(head: bytes) -> Optional[Tuple[str, str]]:
+    """WB-1574: ``(media type, extension)`` of an MP4/QuickTime video from its first box — an ``ftyp``
+    box of a sane size whose major brand is a video brand (HEIF image brands are no video) — or
+    ``None``. H.264 and HEVC both sit in these containers; the codec is not looked at."""
+    head = bytes(head[:64])
+    if len(head) < 12 or head[4:8] != b"ftyp":
+        return None
+    box = int.from_bytes(head[:4], "big")
+    if not 16 <= box <= 4096:
+        return None
+    brand = head[8:12]
+    if brand in _QT_BRANDS:
+        return "video/quicktime", ".mov"
+    if brand in _MP4_BRANDS:
+        return "video/mp4", ".mp4"
+    return None
+
+
+def _frei(folder: Path) -> int:
+    """Free bytes on the disk of *folder* (a seam for tests)."""
+    return shutil.disk_usage(str(folder)).free
 
 
 def clean_name(name: Any, ext: str) -> str:
@@ -144,17 +197,48 @@ def _write(folder: Path, filename: str, data: bytes) -> Path:
 class Uploads:
     """The plugin's upload index (thread-safe; the HTTP server is threaded)."""
 
-    def __init__(self, home: Path, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, home: Path, clock: Callable[[], float] = time.time, werkstatt: Any = None) -> None:
         self.home = Path(home)
         self.clock = clock
+        self.werkstatt = werkstatt                        # WB-1574: medien.Werkstatt for posters, or None
         self._lock = threading.Lock()
         self._items: Dict[str, Dict[str, Any]] = {}        # id -> record (insertion order = age)
         self._bound: Dict[Tuple[str, str], List[str]] = {}  # (session_key, client_message_id) -> ids
+        self._sweeper: Optional[threading.Thread] = None   # WB-1574: periodic sweep (daemon thread)
+        self._halt = threading.Event()
+
+    # -- periodic sweep (WB-1574) ----------------------------------------------------------------
+    def start_sweeper(self, interval: float = SWEEP_S) -> None:
+        """Sweep now and then every *interval* seconds until :meth:`stop` — orphan piece files go
+        even when no new upload ever comes."""
+        if self._sweeper is not None and self._sweeper.is_alive():
+            return
+        self._halt = halt = threading.Event()
+
+        def loop() -> None:
+            while not halt.is_set():
+                try:
+                    self.sweep()
+                except Exception:                      # a sweep must never end the timer
+                    pass
+                halt.wait(interval)
+
+        self._sweeper = threading.Thread(target=loop, name="werkbank-uploads-sweep", daemon=True)
+        self._sweeper.start()
+
+    def stop(self) -> None:
+        self._halt.set()
+        thread, self._sweeper = self._sweeper, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(5)
 
     @staticmethod
     def public(rec: Dict[str, Any]) -> Dict[str, Any]:
-        return {"id": rec["id"], "name": rec["name"], "type": rec["type"], "size": rec["size"],
-                "kind": rec["kind"]}
+        out = {"id": rec["id"], "name": rec["name"], "type": rec["type"], "size": rec["size"],
+               "kind": rec["kind"]}
+        if rec.get("video"):
+            out["poster"] = bool(rec.get("poster"))
+        return out
 
     # -- store ---------------------------------------------------------------------------------
     def store(self, session_key: str, name: Any, data: bytes) -> Dict[str, Any]:
@@ -192,6 +276,213 @@ class Uploads:
             self._trim()
         return self.public(rec)
 
+    # -- videos in pieces (WB-1574) --------------------------------------------------------------
+    def part_path(self, upload_id: str) -> str:
+        return str(_cache_dir(self.home, DOCUMENT) / f".teil_{upload_id[3:15]}.part")
+
+    @staticmethod
+    def _pieces(size: int) -> int:
+        return (size + CHUNK - 1) // CHUNK
+
+    def begin(self, session_key: str, name: Any, size: Any, declared: Any) -> Dict[str, Any]:
+        """Announce a video: ``{id, name, size, chunk_size, chunks}``. The name's extension and the
+        browser's type only pre-check (``finish`` reads the bytes); size, quota and free disk are
+        checked here, before a byte is written."""
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise UploadError(400, "bad size", "Die Größe des Videos fehlt.")
+        if size > MAX_VIDEO:
+            raise UploadError(413, "too large", f"Das Video ist größer als {MAX_VIDEO // 1024 ** 3} GB.")
+        ext = _ext(name if isinstance(name, str) else "")
+        if ext not in VIDEO_ENDUNGEN or (declared if isinstance(declared, str) else None) not in VIDEO_ANGABEN:
+            raise UploadError(415, "unsupported type", "Als Video gehen MP4 und MOV (iPhone).")
+        self.sweep()
+        folder = _cache_dir(self.home, DOCUMENT)
+        with self._lock:
+            open_ = sum(1 for r in self._items.values() if r["session_key"] == session_key and not r["bound"])
+            if open_ >= MAX_OPEN:
+                raise UploadError(429, "too many uploads",
+                                  "Zu viele noch nicht gesendete Anhänge — erst senden oder entfernen.")
+            offen = sum(r["size"] for r in self._items.values() if r.get("video") and not r["bound"])
+            if offen + size > MAX_OFFEN_BYTES:
+                raise UploadError(429, "quota", "Zu viele große Uploads warten noch auf das Senden — erst "
+                                                "senden oder entfernen.")
+            rest = sum(r["size"] - len(r["chunks"]) * CHUNK for r in self._items.values()
+                       if r.get("teil"))
+            try:
+                _secure_dir(folder)
+                frei = _frei(folder)
+            except OSError:
+                frei = 0
+            if frei - max(0, rest) - size < MIN_FREI:
+                raise UploadError(507, "disk full", "Auf dem Hermes-Rechner ist zu wenig Platz für dieses Video.")
+            upload_id = "up_" + secrets.token_hex(12)
+            path = self.part_path(upload_id)
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                os.close(fd)
+            except OSError as exc:
+                code = errno.errorcode.get(exc.errno or 0, "OSError")
+                raise UploadError(500, "storage failed",
+                                  f"Das Video ließ sich im Medien-Cache von Hermes nicht anlegen ({code}).") from None
+            now = self.clock()
+            rec = {"id": upload_id, "session_key": session_key, "name": clean_name(name, ext),
+                   "type": VIDEO_ENDUNGEN[ext], "size": size, "kind": DOCUMENT, "path": path, "created": now,
+                   "bound": None, "video": True, "teil": True, "chunks": set(), "touched": now,
+                   "poster": None}
+            self._items[upload_id] = rec
+            self._trim()
+        return {"id": upload_id, "name": rec["name"], "size": size, "chunk_size": CHUNK,
+                "chunks": self._pieces(size)}
+
+    def _pending(self, session_key: str, upload_id: str) -> Dict[str, Any]:
+        rec = self._items.get(upload_id)
+        if rec is None or rec["session_key"] != session_key or not rec.get("video"):
+            raise UploadError(404, "unknown upload", "Diesen Anhang gibt es (nicht mehr).")
+        return rec
+
+    def chunk(self, session_key: str, upload_id: str, index: Any, reader: Any, length: int) -> Dict[str, Any]:
+        """Write piece *index* (exactly its length, read from *reader*) at its offset. A repeat
+        writes the same place again; a piece that does not arrive whole is not counted."""
+        with self._lock:
+            rec = self._pending(session_key, upload_id)
+            if not rec.get("teil"):
+                raise UploadError(409, "finished", "Dieses Video ist schon vollständig.")
+            n = self._pieces(rec["size"])
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < n:
+                raise UploadError(400, "bad index", "Dieses Stück gehört nicht zum Video.")
+            want = min(CHUNK, rec["size"] - index * CHUNK)
+            if length != want:
+                raise UploadError(400, "bad length", "Das Stück hat nicht die angekündigte Länge.")
+            path = rec["path"]
+            rec["schreibend"] = rec.get("schreibend", 0) + 1     # ``finish`` waits for this to end
+            rec["touched"] = self.clock()
+        try:
+            return self._write_piece(session_key, upload_id, rec, path, index, reader, want, n)
+        finally:
+            with self._lock:
+                rec["schreibend"] = max(0, rec.get("schreibend", 0) - 1)
+
+    def _write_piece(self, session_key: str, upload_id: str, rec: Dict[str, Any], path: str, index: int,
+                     reader: Any, want: int, n: int) -> Dict[str, Any]:
+        try:
+            fd = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            raise UploadError(404, "unknown upload", "Diesen Anhang gibt es (nicht mehr).") from None
+        got = 0
+        try:
+            offset = index * CHUNK
+            while got < want:
+                block = reader.read(min(1024 * 1024, want - got))
+                if not block:
+                    break
+                os.pwrite(fd, block, offset + got)
+                got += len(block)
+        except OSError as exc:
+            if isinstance(exc, (ConnectionError, TimeoutError)):
+                got = -1
+            else:
+                code = errno.errorcode.get(exc.errno or 0, "OSError")
+                raise UploadError(500, "storage failed",
+                                  f"Das Stück ließ sich nicht speichern ({code}).") from None
+        finally:
+            os.close(fd)
+        if got != want:
+            raise UploadError(400, "incomplete", "Das Stück kam nicht vollständig an.")
+        with self._lock:
+            rec = self._pending(session_key, upload_id)
+            if rec.get("teil"):
+                rec["chunks"].add(index)
+                rec["touched"] = self.clock()
+            return {"index": index, "received": len(rec["chunks"]) if rec.get("teil") else n, "chunks": n}
+
+    def finish(self, session_key: str, upload_id: str) -> Dict[str, Any]:
+        """Every piece there, the announced size, an ``ftyp`` video box: the piece file becomes
+        ``doc_<id>_<name>`` and an ordinary upload. A video that fails the type check goes."""
+        with self._lock:
+            rec = self._pending(session_key, upload_id)
+            if not rec.get("teil"):
+                return self.public(rec)                # a repeated finish (its answer got lost)
+            if rec.get("schreibend", 0) > 0:
+                raise UploadError(409, "writing", "Es sind noch Stücke unterwegs — gleich nochmal versuchen.")
+            n = self._pieces(rec["size"])
+            missing = [i for i in range(n) if i not in rec["chunks"]]
+            if missing:
+                raise UploadError(409, "incomplete", f"Es fehlen noch {len(missing)} von {n} Stücken.",
+                                  fehlend=missing[:50])
+            rec["teil"] = False                         # no piece writes from here on
+            rec["created"] = self.clock()               # OPEN_TTL_S counts from the finished video
+            path = rec["path"]
+        try:
+            with open(path, "rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                head = handle.read(64)
+        except OSError:
+            size, head = -1, b""
+        found = sniff_video(head) if size == rec["size"] else None
+        if found is None:
+            with self._lock:
+                self._forget(upload_id, delete=True)
+            if size != rec["size"]:
+                raise UploadError(400, "bad size", "Das Video kam nicht in der angekündigten Größe an.")
+            raise UploadError(415, "unsupported type", "Das ist kein MP4- oder MOV-Video.")
+        media_type, ext = found
+        shown = clean_name(rec["name"], ext)
+        final = str(Path(path).with_name(f"doc_{upload_id[3:15]}_{shown}"))
+        try:
+            os.link(path, final)                       # never over an existing file
+            os.unlink(path)
+        except OSError as exc:
+            with self._lock:
+                self._forget(upload_id, delete=True)
+            code = errno.errorcode.get(exc.errno or 0, "OSError")
+            raise UploadError(500, "storage failed",
+                              f"Das Video ließ sich im Medien-Cache von Hermes nicht ablegen ({code}).") from None
+        with self._lock:
+            rec.update(path=final, name=shown, type=media_type, created=self.clock())
+            rec.pop("chunks", None)
+        self._poster(rec)
+        return self.public(rec)
+
+    def _poster(self, rec: Dict[str, Any]) -> None:
+        """A JPEG poster (first frame after 0.5 s, else the first) by the shared ffmpeg workshop;
+        waits ``POSTER_WAIT_S`` at most — a later one still lands and shows on the next read."""
+        werk = self.werkstatt
+        if werk is None or not getattr(werk, "available", False):
+            return
+        out = Path(rec["path"]).with_name(f".poster_{rec['id'][3:15]}.jpg")
+        done = threading.Event()
+        base = ["-protocol_whitelist", "file", "-f", "mov", "-i", rec["path"], "-frames:v", "1",
+                "-vf", f"scale='min({POSTER_PX},iw)':-2", "-c:v", "mjpeg", "-q:v", "7"]
+
+        def job() -> None:
+            try:
+                ok = werk.ffmpeg(["-ss", "0.5"] + base, out, fmt="mjpeg", timeout=60, mem_bytes=POSTER_AS)
+                if not ok:
+                    ok = werk.ffmpeg(base, out, fmt="mjpeg", timeout=60, mem_bytes=POSTER_AS)
+                if ok:
+                    with self._lock:
+                        if self._items.get(rec["id"]) is rec:
+                            rec["poster"] = str(out)
+                        else:
+                            try:
+                                os.unlink(out)
+                            except OSError:
+                                pass
+            finally:
+                done.set()
+
+        werk.submit(job, prio=0)
+        done.wait(POSTER_WAIT_S)
+
+    def preview(self, session_key: str, upload_id: str) -> Optional[Tuple[str, str]]:
+        """``(path, "image/jpeg")`` of a finished video's poster, else ``None``."""
+        with self._lock:
+            rec = self._items.get(upload_id)
+            if (rec is None or rec["session_key"] != session_key or not rec.get("video") or rec.get("teil")
+                    or not rec.get("poster") or not os.path.isfile(rec["poster"])):
+                return None
+            return rec["poster"], "image/jpeg"
+
     def _trim(self) -> None:
         while len(self._items) > MAX_INDEX:
             victim = next((i for i, r in self._items.items() if r["bound"]), next(iter(self._items)))
@@ -208,22 +499,50 @@ class Uploads:
                 if not ids:
                     del self._bound[(rec["session_key"], rec["bound"])]
         if delete:
-            try:
-                os.unlink(rec["path"])
-            except OSError:
-                pass
+            for path in (rec["path"], rec.get("poster")):
+                if not path:
+                    continue
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
     def sweep(self) -> None:
         """Delete unbound uploads older than ``OPEN_TTL_S``; forget entries whose file is gone or older
-        than ``KEEP_S`` (the gateway deletes those files itself)."""
+        than ``KEEP_S`` (the gateway deletes those files itself). WB-1574: a half video goes after
+        ``PENDING_TTL_S`` without a new piece; piece and poster files no record knows (an earlier
+        process) go once they are that old."""
         now = self.clock()
         with self._lock:
             for upload_id, rec in list(self._items.items()):
                 age = now - rec["created"]
-                if not rec["bound"] and age > OPEN_TTL_S:
+                if rec.get("teil"):
+                    if rec.get("schreibend", 0) > 0:
+                        continue                         # a piece is being written right now
+                    if now - rec["touched"] > PENDING_TTL_S or not os.path.exists(rec["path"]):
+                        self._forget(upload_id, delete=True)
+                elif not rec["bound"] and age > OPEN_TTL_S:
                     self._forget(upload_id, delete=True)
                 elif age > KEEP_S or not os.path.exists(rec["path"]):
                     self._forget(upload_id, delete=False)
+            known = {os.path.basename(p) for r in self._items.values() for p in (r["path"], r.get("poster")) if p}
+        self._sweep_orphans(known)
+
+    def _sweep_orphans(self, known: set) -> None:
+        folder = _cache_dir(self.home, DOCUMENT)
+        limit = self.clock() - PENDING_TTL_S
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name in known or not (_TEIL_RE.fullmatch(entry.name) or _POSTER_RE.fullmatch(entry.name)):
+                continue
+            try:
+                if entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime < limit:
+                    os.unlink(entry.path)
+            except OSError:
+                pass
 
     def discard(self, session_key: str, upload_id: str) -> str:
         """The owner took an unsent attachment back (the chip's ✕): ``"deleted"`` (index entry and file
@@ -242,7 +561,8 @@ class Uploads:
         """``(path, media type, name, kind)`` of an upload of THIS session whose file still exists."""
         with self._lock:
             rec = self._items.get(upload_id)
-            if rec is None or rec["session_key"] != session_key or not os.path.isfile(rec["path"]):
+            if (rec is None or rec["session_key"] != session_key or rec.get("teil")
+                    or not os.path.isfile(rec["path"])):
                 return None
             return rec["path"], rec["type"], rec["name"], rec["kind"]
 
@@ -264,8 +584,8 @@ class Uploads:
         self.sweep()
         with self._lock:
             recs = [self._items.get(i) for i in ids]
-            if any(r is None or r["session_key"] != session_key or r["bound"] or not os.path.isfile(r["path"])
-                   for r in recs):
+            if any(r is None or r["session_key"] != session_key or r["bound"] or r.get("teil")
+                   or not os.path.isfile(r["path"]) for r in recs):
                 raise UploadError(400, "unknown attachment",
                                   "Ein Anhang ist unbekannt, abgelaufen oder schon gesendet.")
             for r in recs:

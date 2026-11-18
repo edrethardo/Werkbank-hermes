@@ -171,6 +171,26 @@ listeners that do not know the type ignore it.
 * `DELETE /v1/s/{key}/uploads/{upload_id}` (no body, else `400`) → `{deleted: upload_id}`: an upload of
   THIS session not sent yet goes, file included (the board chip's ✕; frees the `429` quota). Sent → `409`,
   unknown or another session's → `404`.
+* Videos in pieces (WB-1574, `uploads.py`), up to 1 GB, never as base64:
+  `POST /v1/s/{key}/uploads/begin {name, size, type}` → `{upload_id, name, size, chunk_size, chunks}`
+  (`chunk_size` 8 MiB). `name` must end in `.mp4 .m4v .mov` and `type` be empty or
+  `video/mp4|quicktime|x-m4v` (`415`); `size` 1 B–1 GB (`400`/`413`); `429` more than 20 open uploads or
+  more than 4 GB of announced videos not sent yet; `507` when the disk would keep less than 1 GB free.
+  An owner-only piece file `.teil_<id>.part` lands in `cache/documents`.
+  `PUT /v1/s/{key}/uploads/{upload_id}/chunks/{index}` (raw bytes, `Content-Length` exactly the length
+  of that piece, `413` above `chunk_size` before reading, `411` without a length) → `{index, received,
+  chunks}`; any order, a repeat writes the same place again; `400` wrong length/index or an incomplete
+  body, `404` unknown / another session's / given up. Runs under the header deadline and the file
+  transfer quota (`503`).
+  `POST /v1/s/{key}/uploads/{upload_id}/finish {}` → the record like a single upload plus `poster`
+  (bool): `409 {fehlend: [indexes]}` while pieces are missing; then the size and the `ftyp` box decide
+  (`video/mp4` for ISO/MP4 brands, `video/quicktime` for `qt  `; HEIF brands and everything else `415`,
+  the piece file deleted) and the file becomes `doc_<id>_<name>`. A repeated finish answers the same
+  record. With ffmpeg a JPEG poster (first frame, ≤ 640 px; locked input `-f mov`) is made on the
+  shared media workshop; `finish` waits up to 15 s for it. `DELETE …/uploads/{id}` also takes back a
+  half video. A half video without a new piece for 30 min goes; piece/poster files no record knows go
+  once they are 30 min old. `GET …/uploads/{id}` of a video answers its poster (`image/jpeg`) or `404`,
+  never the video.
 * `POST /v1/s/{key}/messages {text, client_message_id, attachments: [upload_id, …]}` (WB-1174): 1–10
   upload ids of this session, not sent yet, no repeats (else `400`, nothing sent); `text` may then be
   empty. Sent with `inject_message(…, media_urls=[paths], media_types=[types])` — the turn gets them like
