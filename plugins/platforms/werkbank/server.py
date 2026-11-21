@@ -858,7 +858,8 @@ def _handler(app: WerkbankServer):
             if app.uploads is None:
                 return self._refuse(501, "not implemented", "Anhänge sind in diesem Hermes-Plugin nicht eingerichtet.")
             try:
-                out = app.uploads.begin(key, body.get("name"), body.get("size"), body.get("type", ""))
+                out = app.uploads.begin(key, body.get("name"), body.get("size"), body.get("type", ""),
+                                        body.get("art", "video"))
             except uploads_mod.UploadError as e:
                 return self._refuse(e.status, e.error, e.grund, **e.extra)
             logger.info("werkbank: video announced (%d bytes, %d pieces)", out["size"], out["chunks"])

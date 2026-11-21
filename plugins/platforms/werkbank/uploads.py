@@ -12,8 +12,8 @@ gateway's housekeeping (older than 24 h). Never in a project, never in the board
 
 What: the bytes decide, never the name or a declared type (``sniff``). Images JPEG/PNG/GIF/WebP go to
 the turn as images; HEIC/HEIF as a file (``application/octet-stream``: the vision path cannot decode it
-without ``pillow_heif``); PDF, office documents (ZIP + their extension) and UTF-8 text as documents.
-Anything else — SVG, executables, archives — is refused.
+without ``pillow_heif``); PDF, office documents (ZIP + their extension), ``.zip`` archives (ZIP head + extension; WB-1639) and UTF-8
+text as documents. Anything else — SVG, executables, other archives — is refused.
 
 The index (id → file, message → ids) lives in this process only: after a gateway restart a message
 shows its ``media_count`` again, nothing more. Unbound uploads go after ``OPEN_TTL_S``.
@@ -27,6 +27,10 @@ an ordinary upload. ``discard`` and the sweep (``PENDING_TTL_S`` without a piece
 of an earlier process by their age) delete the piece file. Open video bytes have a quota
 (``MAX_OFFEN_BYTES``) and the disk keeps ``MIN_FREI`` free. With a ``werkstatt`` (ffmpeg) a finished
 video gets a JPEG poster; the video itself is never served back.
+
+WB-1639: the same pieces carry a ZIP (``begin(..., art="zip")``, ``.zip`` name, ``ZIP_ANGABEN``): ``finish``
+checks ``PK\\x03\\x04`` / ``PK\\x05\\x06`` (``sniff_zip``), there is no poster and nothing is ever
+unpacked. Up to ``MAX_FILE`` a ZIP may also come in one request (``sniff``: bytes + ``.zip`` name).
 """
 
 from __future__ import annotations
@@ -73,6 +77,8 @@ POSTER_AS = 1536 * 1024 ** 2       # RLIMIT_AS of a poster ffmpeg (≈1.5 GB): a
 SWEEP_S = 300                      # the periodic sweep (5 min)
 VIDEO_ENDUNGEN = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime"}
 VIDEO_ANGABEN = ("", "video/mp4", "video/quicktime", "video/x-m4v")    # what a browser may announce
+ZIP_TYP = "application/zip"
+ZIP_ANGABEN = ("", "application/zip", "application/x-zip-compressed")   # WB-1639: what a browser may announce
 _QT_BRANDS = (b"qt  ",)
 _MP4_BRANDS = (b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V ",
                b"M4VH", b"M4VP", b"MSNV", b"dash", b"3gp4", b"3gp5", b"3gp6", b"hvc1", b"mmp4")
@@ -111,6 +117,8 @@ def sniff(data: bytes, name: str = "") -> Optional[Tuple[str, str, str]]:
     ext = _ext(name)
     if head.startswith(b"PK\x03\x04") and ext in _OFFICE:
         return DOCUMENT, _OFFICE[ext], ext
+    if ext == ".zip" and sniff_zip(head):                  # WB-1639: stored, never unpacked
+        return DOCUMENT, ZIP_TYP, ".zip"
     if ext in _TEXT and b"\x00" not in data[:65536]:
         try:
             bytes(data[:65536]).decode("utf-8")
@@ -119,6 +127,13 @@ def sniff(data: bytes, name: str = "") -> Optional[Tuple[str, str, str]]:
                 return None
         return DOCUMENT, _TEXT[ext], ext
     return None
+
+
+def sniff_zip(head: bytes) -> bool:
+    """WB-1639: a ZIP starts with a local file header (``PK\\x03\\x04``) or is the empty archive
+    (``PK\\x05\\x06``). Nothing else — the name only pre-checks."""
+    head = bytes(head[:4])
+    return head in (b"PK\x03\x04", b"PK\x05\x06")
 
 
 def sniff_video(head: bytes) -> Optional[Tuple[str, str]]:
@@ -284,16 +299,24 @@ class Uploads:
     def _pieces(size: int) -> int:
         return (size + CHUNK - 1) // CHUNK
 
-    def begin(self, session_key: str, name: Any, size: Any, declared: Any) -> Dict[str, Any]:
-        """Announce a video: ``{id, name, size, chunk_size, chunks}``. The name's extension and the
-        browser's type only pre-check (``finish`` reads the bytes); size, quota and free disk are
-        checked here, before a byte is written."""
+    def begin(self, session_key: str, name: Any, size: Any, declared: Any, art: Any = "video") -> Dict[str, Any]:
+        """Announce a video (or, WB-1639, ``art="zip"`` a ZIP): ``{id, name, size, chunk_size, chunks}``.
+        The name's extension and the browser's type only pre-check (``finish`` reads the bytes);
+        size, quota and free disk are checked here, before a byte is written."""
+        if art not in ("video", "zip"):
+            raise UploadError(415, "unsupported type", "Diese Art von Datei geht nicht in Stücken.")
+        zip_ = art == "zip"
+        wort = "Die ZIP-Datei" if zip_ else "Das Video"
         if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-            raise UploadError(400, "bad size", "Die Größe des Videos fehlt.")
+            raise UploadError(400, "bad size", f"Die Größe {'der ZIP-Datei' if zip_ else 'des Videos'} fehlt.")
         if size > MAX_VIDEO:
-            raise UploadError(413, "too large", f"Das Video ist größer als {MAX_VIDEO // 1024 ** 3} GB.")
+            raise UploadError(413, "too large", f"{wort} ist größer als {MAX_VIDEO // 1024 ** 3} GB.")
         ext = _ext(name if isinstance(name, str) else "")
-        if ext not in VIDEO_ENDUNGEN or (declared if isinstance(declared, str) else None) not in VIDEO_ANGABEN:
+        angabe = declared if isinstance(declared, str) else None
+        if zip_:
+            if ext != ".zip" or angabe not in ZIP_ANGABEN:
+                raise UploadError(415, "unsupported type", "Das ist keine ZIP-Datei (.zip).")
+        elif ext not in VIDEO_ENDUNGEN or angabe not in VIDEO_ANGABEN:
             raise UploadError(415, "unsupported type", "Als Video gehen MP4 und MOV (iPhone).")
         self.sweep()
         folder = _cache_dir(self.home, DOCUMENT)
@@ -302,7 +325,7 @@ class Uploads:
             if open_ >= MAX_OPEN:
                 raise UploadError(429, "too many uploads",
                                   "Zu viele noch nicht gesendete Anhänge — erst senden oder entfernen.")
-            offen = sum(r["size"] for r in self._items.values() if r.get("video") and not r["bound"])
+            offen = sum(r["size"] for r in self._items.values() if r.get("stueck") and not r["bound"])
             if offen + size > MAX_OFFEN_BYTES:
                 raise UploadError(429, "quota", "Zu viele große Uploads warten noch auf das Senden — erst "
                                                 "senden oder entfernen.")
@@ -314,7 +337,7 @@ class Uploads:
             except OSError:
                 frei = 0
             if frei - max(0, rest) - size < MIN_FREI:
-                raise UploadError(507, "disk full", "Auf dem Hermes-Rechner ist zu wenig Platz für dieses Video.")
+                raise UploadError(507, "disk full", f"Auf dem Hermes-Rechner ist zu wenig Platz für {'diese ZIP-Datei' if zip_ else 'dieses Video'}.")
             upload_id = "up_" + secrets.token_hex(12)
             path = self.part_path(upload_id)
             try:
@@ -323,12 +346,12 @@ class Uploads:
             except OSError as exc:
                 code = errno.errorcode.get(exc.errno or 0, "OSError")
                 raise UploadError(500, "storage failed",
-                                  f"Das Video ließ sich im Medien-Cache von Hermes nicht anlegen ({code}).") from None
+                                  f"{wort} ließ sich im Medien-Cache von Hermes nicht anlegen ({code}).") from None
             now = self.clock()
-            rec = {"id": upload_id, "session_key": session_key, "name": clean_name(name, ext),
-                   "type": VIDEO_ENDUNGEN[ext], "size": size, "kind": DOCUMENT, "path": path, "created": now,
-                   "bound": None, "video": True, "teil": True, "chunks": set(), "touched": now,
-                   "poster": None}
+            rec = {"id": upload_id, "session_key": session_key, "name": clean_name(name, ".zip" if zip_ else ext),
+                   "type": ZIP_TYP if zip_ else VIDEO_ENDUNGEN[ext], "size": size, "kind": DOCUMENT, "path": path,
+                   "created": now, "bound": None, "video": not zip_, "stueck": True, "art": art, "teil": True,
+                   "chunks": set(), "touched": now, "poster": None}
             self._items[upload_id] = rec
             self._trim()
         return {"id": upload_id, "name": rec["name"], "size": size, "chunk_size": CHUNK,
@@ -336,7 +359,7 @@ class Uploads:
 
     def _pending(self, session_key: str, upload_id: str) -> Dict[str, Any]:
         rec = self._items.get(upload_id)
-        if rec is None or rec["session_key"] != session_key or not rec.get("video"):
+        if rec is None or rec["session_key"] != session_key or not rec.get("stueck"):
             raise UploadError(404, "unknown upload", "Diesen Anhang gibt es (nicht mehr).")
         return rec
 
@@ -418,12 +441,17 @@ class Uploads:
                 head = handle.read(64)
         except OSError:
             size, head = -1, b""
-        found = sniff_video(head) if size == rec["size"] else None
+        found = None
+        if size == rec["size"]:
+            found = (ZIP_TYP, ".zip") if (rec.get("art") == "zip" and sniff_zip(head)) else (
+                sniff_video(head) if rec.get("art") != "zip" else None)
         if found is None:
             with self._lock:
                 self._forget(upload_id, delete=True)
             if size != rec["size"]:
-                raise UploadError(400, "bad size", "Das Video kam nicht in der angekündigten Größe an.")
+                raise UploadError(400, "bad size", "Die Datei kam nicht in der angekündigten Größe an.")
+            if rec.get("art") == "zip":
+                raise UploadError(415, "unsupported type", "Das ist keine ZIP-Datei.")
             raise UploadError(415, "unsupported type", "Das ist kein MP4- oder MOV-Video.")
         media_type, ext = found
         shown = clean_name(rec["name"], ext)
@@ -440,7 +468,8 @@ class Uploads:
         with self._lock:
             rec.update(path=final, name=shown, type=media_type, created=self.clock())
             rec.pop("chunks", None)
-        self._poster(rec)
+        if rec.get("video"):                                   # WB-1639: a ZIP gets no poster
+            self._poster(rec)
         return self.public(rec)
 
     def _poster(self, rec: Dict[str, Any]) -> None:
