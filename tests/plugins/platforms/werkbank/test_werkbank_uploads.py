@@ -66,7 +66,8 @@ def test_type_comes_from_the_magic_bytes(srv, data, name, want_kind, want_type, 
     (b"MZ\x90\x00" + b"\x00" * 60, "programm.exe"),
     (b"#!/bin/sh\nrm -rf /\n", "skript.sh"),
     (b"\x00\x01binary", "daten.txt"),                                    # text with NUL is not text
-    (b"PK\x03\x04" + b"\x00" * 30, "archiv.zip"),                         # zip only as an office file
+    (b"PK\x03\x04" + b"\x00" * 30, "archiv.rar"),                         # a ZIP head only as office/.zip (WB-1639)
+    (b"MZ\x90\x00" + b"\x00" * 60, "archiv.zip"),                         # a .zip name alone is no ZIP
 ])
 def test_unknown_types_are_refused_415(srv, data, name):
     status, answer = _upload(srv, data, name)

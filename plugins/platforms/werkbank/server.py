@@ -545,6 +545,9 @@ def _handler(app: WerkbankServer):
                 path, media_type = poster
                 kind = uploads_mod.IMAGE
             try:
+                if os.path.getsize(path) > uploads_mod.MAX_FILE:
+                    # WB-1639: a big ZIP (pieces) is never sent back cut off — no preview, like a poster-less video
+                    return self._refuse(404, "no preview", "Für diese Datei gibt es keine Vorschau.")
                 with open(path, "rb") as handle:
                     data = handle.read(uploads_mod.MAX_FILE + 1)
             except OSError:
@@ -858,7 +861,8 @@ def _handler(app: WerkbankServer):
             if app.uploads is None:
                 return self._refuse(501, "not implemented", "Anhänge sind in diesem Hermes-Plugin nicht eingerichtet.")
             try:
-                out = app.uploads.begin(key, body.get("name"), body.get("size"), body.get("type", ""))
+                out = app.uploads.begin(key, body.get("name"), body.get("size"), body.get("type", ""),
+                                        body.get("art", "video"))
             except uploads_mod.UploadError as e:
                 return self._refuse(e.status, e.error, e.grund, **e.extra)
             logger.info("werkbank: video announced (%d bytes, %d pieces)", out["size"], out["chunks"])

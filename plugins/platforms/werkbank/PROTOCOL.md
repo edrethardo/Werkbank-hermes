@@ -172,8 +172,11 @@ listeners that do not know the type ignore it.
   THIS session not sent yet goes, file included (the board chip's ✕; frees the `429` quota). Sent → `409`,
   unknown or another session's → `404`.
 * Videos in pieces (WB-1574, `uploads.py`), up to 1 GB, never as base64:
-  `POST /v1/s/{key}/uploads/begin {name, size, type}` → `{upload_id, name, size, chunk_size, chunks}`
-  (`chunk_size` 8 MiB). `name` must end in `.mp4 .m4v .mov` and `type` be empty or
+  `POST /v1/s/{key}/uploads/begin {name, size, type, art?}` → `{upload_id, name, size, chunk_size, chunks}`
+  (`chunk_size` 8 MiB). `art` is `"video"` (default) or, WB-1639, `"zip"`: then `name` must end in `.zip`
+  and `type` be empty or `application/zip|x-zip-compressed` (`415`); `finish` wants `PK\x03\x04` or
+  `PK\x05\x06` at the start, makes no poster and never unpacks. For a video `name` must end in
+  `.mp4 .m4v .mov` and `type` be empty or
   `video/mp4|quicktime|x-m4v` (`415`); `size` 1 B–1 GB (`400`/`413`); `429` more than 20 open uploads or
   more than 4 GB of announced videos not sent yet; `507` when the disk would keep less than 1 GB free.
   An owner-only piece file `.teil_<id>.part` lands in `cache/documents`.
