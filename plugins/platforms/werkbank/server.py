@@ -545,6 +545,9 @@ def _handler(app: WerkbankServer):
                 path, media_type = poster
                 kind = uploads_mod.IMAGE
             try:
+                if os.path.getsize(path) > uploads_mod.MAX_FILE:
+                    # WB-1639: a big ZIP (pieces) is never sent back cut off — no preview, like a poster-less video
+                    return self._refuse(404, "no preview", "Für diese Datei gibt es keine Vorschau.")
                 with open(path, "rb") as handle:
                     data = handle.read(uploads_mod.MAX_FILE + 1)
             except OSError:

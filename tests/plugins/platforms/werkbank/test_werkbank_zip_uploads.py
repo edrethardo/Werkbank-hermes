@@ -180,3 +180,21 @@ def test_open_zip_bytes_count_against_the_quota(srv, small_pieces, monkeypatch):
     assert _begin(srv, "a.zip", 3 * PIECE)[0] == 200
     status, answer = _begin(srv, "b.zip", 3 * PIECE)
     assert status == 429, answer
+
+
+def test_get_upload_of_a_big_zip_is_404_never_truncated_bytes(srv):
+    """WB-1639 Nachbesserung: a ZIP over MAX_FILE has no preview (like a video without poster)."""
+    from plugins.platforms.werkbank import uploads
+    data = _zip_bytes(PIECE)
+    _, begun = _begin(srv, "gross.zip", len(data))
+    up = begun["upload_id"]
+    _send_all(srv, up, data)
+    assert _finish(srv, up)[0] == 200
+    small = call(srv.port, "GET", session_path("uploads", up), srv.key)
+    assert small[0] == 200 and small[1] == data                     # a small ZIP still comes back
+    path = Path(srv.uploads.file(KEY_SESSION, up)[0])
+    with open(path, "ab") as handle:                                # grow it past the one-shot limit
+        handle.write(b"\0" * (uploads.MAX_FILE + 10 - len(data)))
+    status, answer = call(srv.port, "GET", session_path("uploads", up), srv.key)
+    assert status == 404, status
+    assert answer.get("error") == "no preview"
