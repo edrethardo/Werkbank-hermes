@@ -142,6 +142,8 @@ def attach(inst: Instance, ctx: Any) -> None:
         ansichten.registriere(ctx)
         from . import rootfreigabe      # WB-1486: `root_befehl_anfordern`, the project chat only
         rootfreigabe.registriere(ctx)
+        from . import config, wissen    # WB-1543: `wissen_suchen`, read-only, needs werkbank_pfad
+        wissen.registriere(ctx, config.read(plugin_home(ctx)).werkbank_pfad)
 
 
 def release(inst: Instance, ctx: Any) -> None:

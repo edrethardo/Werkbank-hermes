@@ -7,6 +7,7 @@
           port: 8767                 # default 8767 (NOT 8765, the board's port)
           mirror_to_telegram: true   # default true: the board text, as the owner's message, in the topic
           mirror_name: Aaron         # recommended; unset: "Du" (never the Telegram @-username)
+          werkbank_pfad: /pfad/zum/werkbank-checkout   # WB-1543: enables the tool `wissen_suchen`
 
 The Werkbank board reads the same ``port`` (``bruecke.read_port``). Keep it a plain number.
 
@@ -37,6 +38,7 @@ class Settings:
     mirror_to_telegram: bool = True
     mirror_name: str = ""
     problem: str = ""
+    werkbank_pfad: str = ""        # WB-1543: the Werkbank checkout (for `wissen_suchen`)
 
 
 def _load(home: Path) -> Mapping[str, Any]:
@@ -77,9 +79,11 @@ def from_entry(entry: Any) -> Settings:
     elif port == BOARD_PORT:
         problem = "port 8765 is the Werkbank board's own port"
     name = entry.get("mirror_name")
+    pfad = entry.get("werkbank_pfad")
     return Settings(enabled=_bool(entry.get("enabled"), False), port=port,
                     mirror_to_telegram=_bool(entry.get("mirror_to_telegram"), True),
-                    mirror_name=name.strip() if isinstance(name, str) else "", problem=problem)
+                    mirror_name=name.strip() if isinstance(name, str) else "", problem=problem,
+                    werkbank_pfad=pfad.strip() if isinstance(pfad, str) else "")
 
 
 def read(home: Path) -> Settings:
