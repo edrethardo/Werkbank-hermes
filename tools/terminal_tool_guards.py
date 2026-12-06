@@ -231,10 +231,18 @@ def gateway_lifecycle_block(
         mounted_host=getattr(env, "host_cwd", None),
         env=env,
     )
+    # Local backend: the guard's own host read IS the backend read, so a path missing there is
+    # missing — a `head -c` fallback on the same host only spends the remote-read budget and
+    # blocked large executed scripts whose text merely MENTIONS many relative paths (WB-1742).
+    read_remote_script = None
+    if env_type != "local":
+        read_remote_script = lambda p: _read_script_for_guard(  # noqa: E731
+            env, guard_cwd, p, _MAX_REFERENCED_SCRIPT_BYTES
+        )
     unsafe, refusal = scan_gateway_lifecycle(
         command,
         cwd=guard_cwd,
-        read_remote_script=lambda p: _read_script_for_guard(env, guard_cwd, p, _MAX_REFERENCED_SCRIPT_BYTES),
+        read_remote_script=read_remote_script,
     )
     if unsafe and refusal:
         # Not a lifecycle command: a script the command EXECUTES could not be scanned (budget,

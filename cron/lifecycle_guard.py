@@ -16,7 +16,7 @@ import shlex
 import stat
 import sys
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, Optional, Union
 
 logger = logging.getLogger(__name__)
 
@@ -877,6 +877,12 @@ def _iter_option_values(segment: list[str], start: int, option: str) -> Iterator
 
 def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterator[Path]:
     """Yield the scripts the token at *index* executes, if any."""
+    for candidate in _reference_candidates(segment, index):
+        yield from _resolved_or_nothing(candidate, cwd)
+
+
+def _reference_candidates(segment: list[str], index: int) -> Iterator[str]:
+    """Yield the raw path tokens of the scripts the token at *index* executes, if any."""
     if index >= len(segment):
         return
     executable = segment[index]
@@ -884,7 +890,7 @@ def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterat
 
     if executable_name in {".", "source"}:
         if len(segment) > index + 1:
-            yield from _resolved_or_nothing(segment[index + 1], cwd)
+            yield segment[index + 1]
         return
 
     if executable_name in _SHELL_EXECUTABLES:
@@ -905,27 +911,154 @@ def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterat
                 continue
             break
         if arg_index < len(arguments) and arguments[arg_index] not in _SHELL_COMMAND_FLAGS:
-            yield from _resolved_or_nothing(arguments[arg_index], cwd)
+            yield arguments[arg_index]
         return
 
     # A bare "/" is pathlib's division operator in Python sources, not an executable; resolving it
     # hits the filesystem root and fails the regular-file check, hard-blocking innocent .py scripts.
     if executable.strip("/") and ("/" in executable or executable.endswith((".sh", ".bash", ".zsh"))):
-        yield from _resolved_or_nothing(executable, cwd)
+        yield executable
 
 
-def _iter_referenced_shell_scripts(command: str, *, cwd: Optional[str] = None) -> Iterator[Path]:
+# --- working-directory anchors (WB-1742) --------------------------------------------------------
+
+# Builtins that change the shell's directory. Matched on the BARE token only: `./cd` or
+# `/tmp/x/pushd` is an executable on disk and must be scanned like any other script.
+_DIRECTORY_CHANGERS = frozenset({"cd", "pushd", "popd"})
+# A directory change whose target the guard cannot know (expansion, substitution, glob).
+_UNKNOWN_DIRECTORY_MARKERS = ("$", "`", "*", "?", "[")
+# Directories an executed relative script may be resolved against; more fails closed.
+_MAX_DIRECTORY_ANCHORS = 16
+
+
+class _UnanchoredReference:
+    """An executed relative script the guard cannot place in any known directory — the walk
+    fails closed on it (never yielded for something it could resolve)."""
+
+    __slots__ = ("candidate", "reason")
+
+    def __init__(self, candidate: str, reason: str) -> None:
+        self.candidate = candidate
+        self.reason = reason
+
+
+def _home_directory() -> Optional[str]:
+    try:
+        return str(Path.home())
+    except (RuntimeError, OSError, KeyError):
+        return None
+
+
+def _directory_change_targets(
+    segment: list[str], index: int, anchors: list[Optional[str]], changed: bool,
+) -> Optional[list[str]]:
+    """New anchors for the ``cd``/``pushd``/``popd`` builtin at *index*; ``None`` when the target
+    cannot be determined. A return to an earlier directory (``cd -``, ``popd``, bare ``pushd``)
+    adds nothing once this command changed directory itself — every earlier anchor is kept."""
+    builtin = segment[index]
+    operand: Optional[str] = None
+    options_done = False
+    for argument in segment[index + 1:]:
+        if not options_done and argument == "--":
+            options_done = True
+            continue
+        if not options_done and argument.startswith("-") and argument != "-":
+            continue
+        operand = argument
+        break
+    if builtin == "popd" or (builtin == "pushd" and (operand is None or operand[:1] in "+-")):
+        return [] if changed else None
+    if operand is None:
+        home = _home_directory()
+        return [home] if home else None
+    if operand == "-":
+        return [] if changed else None
+    if any(marker in operand for marker in _UNKNOWN_DIRECTORY_MARKERS):
+        return None
+    if operand.startswith("~") and operand.split("/", 1)[0] != "~":
+        return None  # ~user: the guard does not resolve other users' homes
+    targets: list[str] = []
+    for anchor in anchors:
+        for path in _resolved_or_nothing(operand, anchor):
+            targets.append(str(path))
+    return targets or None
+
+
+def _path_exists(path: Path) -> bool:
+    try:
+        return os.path.lexists(path)
+    except (OSError, ValueError):
+        return False
+
+
+def _anchored_references(
+    candidate: str, anchors: list[Optional[str]], *, unknown: bool, overflow: bool,
+) -> Iterator[Union[Path, _UnanchoredReference]]:
+    path = _expand_candidate_path(candidate)
+    if path is None:
+        return
+    if path.is_absolute():
+        yield path
+        return
+    if overflow:
+        yield _UnanchoredReference(
+            candidate,
+            f"`{candidate}` runs after too many possible working directories "
+            f"(more than {_MAX_DIRECTORY_ANCHORS} `cd` targets)",
+        )
+        return
+    resolved = [p for anchor in anchors for p in _resolved_or_nothing(candidate, anchor)]
+    yield from resolved
+    if unknown and not any(_path_exists(p) for p in resolved):
+        yield _UnanchoredReference(
+            candidate,
+            f"`{candidate}` runs after a `cd` to a directory the guard cannot determine and "
+            "exists in none of the known directories",
+        )
+
+
+def _iter_referenced_shell_scripts(
+    command: str, *, cwd: Optional[str] = None,
+) -> Iterator[Union[Path, _UnanchoredReference]]:
     """Yield scripts executed directly or through a POSIX shell. Each segment is read at the
     original token AND at the peeled wrapper target — additive on purpose: peeling must never REMOVE
-    a reference (a local ``./timeout`` is a script, not the coreutils wrapper)."""
+    a reference (a local ``./timeout`` is a script, not the coreutils wrapper).
+
+    Relative references resolve against EVERY directory the shell may be in (WB-1742): the session
+    *cwd* plus each ``cd``/``pushd`` target, relative targets against all earlier anchors
+    (``cd A || cd B; ./s``, subshells and pipes included — anchors only add scanning). A directory
+    change with an unknown target (``cd $X``, ``cd -``, ``cd ~user``) makes a later relative script
+    that exists in no anchor an ``_UnanchoredReference``; more than ``_MAX_DIRECTORY_ANCHORS``
+    anchors make every later relative script one. Only the bare builtin token changes directory;
+    references are read on every segment regardless."""
+    anchors: list[Optional[str]] = [cwd]
+    changed = unknown = overflow = False
     for segment in _iter_command_segments(command):
         index = _command_token_index(segment)
         if index is None:
             continue
-        yield from _references_at(segment, index, cwd)
         peeled = _peel_transparent_prefixes(segment, index)
-        if peeled != index:
-            yield from _references_at(segment, peeled, cwd)
+        positions = [index] if peeled == index else [index, peeled]
+        for position in positions:
+            for candidate in _reference_candidates(segment, position):
+                yield from _anchored_references(
+                    candidate, anchors, unknown=unknown, overflow=overflow,
+                )
+        for position in positions:
+            if position >= len(segment) or segment[position] not in _DIRECTORY_CHANGERS:
+                continue
+            targets = _directory_change_targets(segment, position, anchors, changed)
+            changed = True
+            if targets is None:
+                unknown = True
+                continue
+            for target in targets:
+                if target in anchors:
+                    continue
+                if len(anchors) >= _MAX_DIRECTORY_ANCHORS:
+                    overflow = True
+                    break
+                anchors.append(target)
 
 
 def _iter_shell_command_payloads(command: str) -> Iterator[str]:
@@ -1127,6 +1260,12 @@ def _contains_unsafe_gateway_action(
         candidates += [(path, False) for path in _iter_referenced_shell_scripts(command, cwd=cwd)]
 
     for script_path, candidate_executed in candidates:
+        if isinstance(script_path, _UnanchoredReference):
+            # An executed relative script after an unknown `cd` (or too many): fail closed. A
+            # mere mention (masked heredoc body) has nothing to scan.
+            if candidate_executed:
+                return _refuse_unreadable(budget, Path(script_path.candidate), script_path.reason)
+            continue
         # Do not touch a FileProvider path even to discover whether the file is hydrated.
         if _on_cloud_path(script_path):
             if candidate_executed:
