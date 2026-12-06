@@ -914,18 +914,46 @@ def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterat
         yield from _resolved_or_nothing(executable, cwd)
 
 
+def _cd_target(segment: list[str], index: int, cwd: Optional[str]) -> Optional[str]:
+    """Directory a ``cd``/``pushd`` segment changes to (anchored on *cwd*), else ``None``. Options
+    (``-P``/``-L``/``--``) are skipped; ``cd`` without operand or ``cd -`` is not followed."""
+    if _executable_name(segment[index]) not in {"cd", "pushd"}:
+        return None
+    for argument in segment[index + 1:]:
+        if argument == "--" or (argument.startswith("-") and argument != "-"):
+            continue
+        if argument == "-":
+            return None
+        for path in _resolved_or_nothing(argument, cwd):
+            return str(path)
+        return None
+    return None
+
+
 def _iter_referenced_shell_scripts(command: str, *, cwd: Optional[str] = None) -> Iterator[Path]:
     """Yield scripts executed directly or through a POSIX shell. Each segment is read at the
     original token AND at the peeled wrapper target — additive on purpose: peeling must never REMOVE
-    a reference (a local ``./timeout`` is a script, not the coreutils wrapper)."""
+    a reference (a local ``./timeout`` is a script, not the coreutils wrapper).
+
+    A preceding ``cd X``/``pushd X`` (``cd X && ./run.sh``) also anchors later relative references
+    on ``X`` — additively too: the reference is still yielded against the original *cwd* (WB-1742:
+    before, ``./run.sh`` was only looked up in the session cwd and the executed script went
+    unscanned)."""
+    cd_cwd = cwd
     for segment in _iter_command_segments(command):
         index = _command_token_index(segment)
         if index is None:
             continue
-        yield from _references_at(segment, index, cwd)
-        peeled = _peel_transparent_prefixes(segment, index)
-        if peeled != index:
-            yield from _references_at(segment, peeled, cwd)
+        target = _cd_target(segment, index, cd_cwd)
+        if target is not None:
+            cd_cwd = target
+            continue
+        anchors = [cd_cwd] if cd_cwd == cwd else [cd_cwd, cwd]
+        for anchor in anchors:
+            yield from _references_at(segment, index, anchor)
+            peeled = _peel_transparent_prefixes(segment, index)
+            if peeled != index:
+                yield from _references_at(segment, peeled, anchor)
 
 
 def _iter_shell_command_payloads(command: str) -> Iterator[str]:
