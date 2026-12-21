@@ -117,7 +117,7 @@ class CLIChatTurnMixin:
 
         if not isinstance(message, TimelineNotification):
             # WB-1212: secrets → placeholders before the turn is staged (session row, display) or sent.
-            message = self._chat_secret_intake(message)
+            message = CLIChatTurnMixin._chat_secret_intake(self, message)  # also on borrowed-method stubs
         self._chat_stage_user_message(agent, message)
         if isinstance(message, TimelineNotification):
             message = str(message)  # UI metadata is on the staged row, never in model content.

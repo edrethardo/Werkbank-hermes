@@ -330,7 +330,7 @@ class InterruptControlMixin:
         names the submission, so ``withdraw_steer`` can settle exactly it, whatever text others carry."""
         if not text or not text.strip():
             return False
-        text = self._secret_intake_turn_text(text)
+        text = InterruptControlMixin._secret_intake_turn_text(self, text)  # WB-1212: also on bare agents
         cleaned = text.strip()
         with _ic_lock(self, "_pending_steer_lock"):
             # fork: werkbank-chat — the folded messages' ids ride with the part's text (WB-1175)
@@ -346,7 +346,7 @@ class InterruptControlMixin:
         to ``steer()``; Codex app-server uses native ``turn/steer``. False when no live turn / empty text."""
         if not text or not text.strip():
             return False
-        text = self._secret_intake_turn_text(text)
+        text = InterruptControlMixin._secret_intake_turn_text(self, text)  # WB-1212: also on bare agents
         cleaned = text.strip()
 
         _native_steer = _ic_codex_method(self, "request_steer")

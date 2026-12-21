@@ -388,7 +388,7 @@ def find_secrets(text: str) -> List[Finding]:
     for m in r._PRIVATE_KEY_RE.finditer(scan):
         add(m.start(), m.end(), "private-key")
     for m in r._TELEGRAM_RE.finditer(scan):
-        add(m.start(2), m.end(3), "telegram-bot-token")
+        add(m.start("id"), m.end("body"), "telegram-bot-token")  # upstream regex: named groups (WB-1801)
     for m in _JWT3_RE.finditer(scan):
         add(m.start(), m.end(), "jwt")
     for m in r._PREFIX_RE.finditer(scan):

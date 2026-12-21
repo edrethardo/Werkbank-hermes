@@ -297,6 +297,8 @@ def resolve_gateway_approval_card(session_key: str, choice: str, request_id: Opt
             if not may_answer(target.authority, actor_id, admin_ids, extra, approval_commands(choice),
                               admitted=admitted):
                 return 0
+        if decided_by is None:  # fork: werkbank-chat — the upstream call shape when no surface is named
+            return resolve_gateway_approval(session_key, choice, request_id=request_id)
         return resolve_gateway_approval(session_key, choice, request_id=request_id,
                                         decided_by=decided_by)  # fork: werkbank-chat
 

@@ -39,6 +39,7 @@ from agent.redact_spaced_cfg import redact_spaced_cfg_assignments
 from agent.redact_zhipu import _ZHIPU_API_KEY_RE
 from agent.redact_vault_values import (  # re-exported: callers import these from agent.redact
     _INTAKE_REDACTION_REFS,  # fork: secret intake (WB-1212) — tests read the open intake set here
+    _VAULT_REDACTION_MAX_PER_PROFILE,  # fork: secret intake (WB-1212) — the per-profile cap tests read
     _vault_scope,
     clear_vault_redaction_values,
     redact_registered_vault_values,

@@ -1024,12 +1024,10 @@ def _dispatch_admitted(
     # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
     # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
     executor = _get_executor(max(max_async_children, live_units))
-    # The parent turn may finish before this worker asks for consent. Keep its
-    # delivery surface alive until the actual worker exits (not just until a
-    # stale monitor marks the registry row finished).
-    from tools.approval import retain_gateway_notify
-    release_approval_surface = retain_gateway_notify(session_key)
-
+    # The parent turn may finish before this worker asks for consent: upstream's dispatch-owned lease
+    # (tools/approval_notify_lease.py, #133514) keeps the chat's background transport for the worker's
+    # lifetime. WB-1801: it supersedes the fork's retain_gateway_notify, which also kept the finished
+    # turn's own notifier registered (upstream: a lease never extends a completed turn's stream).
     from tools.approval_notify_lease import acquire, run as run_with_notify_lease
     lease = acquire(session_key)
     with _records_lock:
@@ -1062,7 +1060,6 @@ def _dispatch_admitted(
         def worker_done(completed):
             try:
                 lease.release()
-                release_approval_surface()
                 if completed.cancelled():
                     _finalize(delegation_id, crash_result("Worker cancelled before start", 0), "interrupted")
             finally:
@@ -1071,7 +1068,6 @@ def _dispatch_admitted(
         future.add_done_callback(worker_done)
     except Exception as exc:  # pragma: no cover — pool submit failure is rare
         retirement.release()
-        release_approval_surface()
         lease.release()
         with _records_lock:
             _records.pop(delegation_id, None)
