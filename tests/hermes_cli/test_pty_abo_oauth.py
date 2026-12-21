@@ -40,6 +40,11 @@ def test_chatgpt_mode_codex_selects_the_codex_model(monkeypatch):
 
 
 def test_resume_does_not_override_the_stored_session_provider(monkeypatch):
+    # Upstream (#140315): a resume browses the profile's store read-only and refuses one that was
+    # never initialized (503), so the sandboxed home needs a real, initialized state.db first.
+    from hermes_constants import get_hermes_home
+    from hermes_state import SessionDB
+    SessionDB(db_path=Path(get_hermes_home()) / "state.db").close()
     env = _env(
         monkeypatch, resume="20260913_120000_abcdef",
         provider="openai-codex", model="gpt-5.4",
