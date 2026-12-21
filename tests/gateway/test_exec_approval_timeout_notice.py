@@ -121,8 +121,8 @@ def test_prompt_carries_request_identity(pending_entry):
     _runner(adapter)._approval_notify_sync(data)
 
     assert adapter.card_request_ids == [pending_entry.data["request_id"]]
-    # Platform metadata stays the thread routing only: the relay forwards it verbatim.
-    assert adapter.card_metadata == [{"thread_id": "t1"}]
+    # Platform metadata stays the thread routing (+ the fork's approval_request_id, WB-1301 retry card).
+    assert adapter.card_metadata == [{"thread_id": "t1", "approval_request_id": pending_entry.data["request_id"]}]
 
 
 @pytest.mark.parametrize("text_fallback", [False, True])

@@ -106,13 +106,16 @@ def _telegram_button(extra):
     entry = _raise_approval(key, "telegram")
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="***", extra=extra))
     adapter._bot = AsyncMock()
-    adapter._approval_state[5] = key
-    adapter._approval_request_ids[5] = entry.data["request_id"]
+    # fork: the card state is bound to the delivered message (chat/thread/message), so send a real card.
+    adapter._bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=42, message_thread_id=None))
+    asyncio.run(adapter.send_exec_approval(chat_id="12345", command="ls", session_key=key,
+                                           request_id=entry.data["request_id"]))
+    token = next(iter(adapter._approval_state))
 
     def answer(uid):
         query = AsyncMock()
-        query.data = "ea:always:5"
-        query.message = MagicMock(chat_id=12345, message_thread_id=None)
+        query.data = f"ea:always:{token}"
+        query.message = MagicMock(chat_id=12345, message_id=42, message_thread_id=None, is_topic_message=False)
         query.from_user = SimpleNamespace(id=int(uid), first_name=f"u{uid}")
         asyncio.run(adapter._handle_callback_query(SimpleNamespace(callback_query=query), MagicMock()))
         return entry.result == "always"

@@ -26,9 +26,13 @@ async def test_refused_tap_on_an_expired_query_does_not_raise(monkeypatch):
     session = "agent:main:telegram:group:1:9"
     alice = pending_from("alice", "Alice", session)
     adapter = _make_adapter()
-    adapter._approval_state = {4: session}
-    adapter._approval_request_ids = {4: alice.data["request_id"]}
-    query = AsyncMock(data="ea:once:4", message=MagicMock(chat_id=1, text_html="x"),
+    # fork: the card state is bound to the delivered message (chat/thread/message), so send a real card.
+    adapter._bot.send_message = AsyncMock(return_value=MagicMock(message_id=77, message_thread_id=9))
+    await adapter.send_exec_approval(chat_id="1", command="ls", session_key=session,
+                                     request_id=alice.data["request_id"], metadata={"thread_id": "9"})
+    (card,) = adapter._approval_state
+    query = AsyncMock(data=f"ea:once:{card}", message=MagicMock(chat_id=1, message_id=77, message_thread_id=9,
+                                                               is_topic_message=True, text_html="x"),
                       from_user=MagicMock(first_name="Bob", id="bob"))
     query.answer.side_effect = BadRequest("Query is too old and response timeout expired or query id is invalid")
 
@@ -36,4 +40,4 @@ async def test_refused_tap_on_an_expired_query_does_not_raise(monkeypatch):
 
     assert query.answer.await_args.kwargs.get("show_alert") is True
     assert not alice.event.is_set()
-    assert 4 in adapter._approval_state  # Alice's card still answers
+    assert card in adapter._approval_state  # Alice's card still answers

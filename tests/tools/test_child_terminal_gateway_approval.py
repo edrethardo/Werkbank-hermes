@@ -71,7 +71,8 @@ def _child_terminal_call(monkeypatch):
     executor's own worker-thread hop."""
     from tools import terminal_tool as TT
     from tools.daemon_pool import DaemonThreadPoolExecutor
-    from tools.delegate_tool import _get_subagent_approval_callback, _set_subagent_approval_cb
+    from tools.delegate_tool_config import _get_subagent_approval_callback  # WB-1801: upstream moved it
+    from tools.terminal_tool import set_approval_callback as _set_subagent_approval_cb
     from tools.thread_context import propagate_context_to_thread
 
     def never_run(*_a, **_k):
@@ -117,6 +118,9 @@ def _run_detached_child(monkeypatch, notify):
         return {"status": "completed", "summary": "test only"}
 
     ad._reset_for_tests()
+    # WB-1801: like the gateway turn runner, publish the transport that may outlive the turn
+    # (upstream's dispatch lease keeps exactly that one, tools/approval_notify_lease.py).
+    notify.background_notify = notify
     A.register_gateway_notify(KEY, notify)  # parent turn running
     try:
         handle = ad.dispatch_async_delegation(
@@ -153,7 +157,7 @@ def test_background_child_terminal_after_parent_turn_end_notifies_once(gateway_t
     assert result.get("status") == "blocked", result
     assert "denied by user" in result["error"], result
     # Delivery is provable from the log: the exact request reached the notifier.
-    assert any(f"Approval request {request_id} handed to notifier for session {KEY}" in r.getMessage()
+    assert any(f"handed to gateway notifier (request_id={request_id}, session={KEY}" in r.getMessage()
                for r in caplog.records), [r.getMessage() for r in caplog.records]
 
 
@@ -167,6 +171,6 @@ def test_unanswered_background_child_request_is_logged_and_fails_closed(gateway_
     assert result.get("status") == "blocked", result
     assert "timed out without user response" in result["error"], result
     messages = [r.getMessage() for r in caplog.records]
-    assert any(f"Approval request {request_id} handed to notifier" in m for m in messages), messages
+    assert any(f"handed to gateway notifier (request_id={request_id}" in m for m in messages), messages
     assert any(f"Approval request {request_id} for session {KEY} ended unanswered (timeout)" in m
                for m in messages), messages

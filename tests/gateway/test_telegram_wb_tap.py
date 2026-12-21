@@ -38,7 +38,9 @@ async def test_off_by_default_writes_nothing(tmp_path):
     adapter._handle_wb_tap = AsyncMock()
     with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}):
         await adapter._handle_callback_query(update, MagicMock())
-    query.answer.assert_not_called()
+    # Upstream (#78788) acks every unhandled callback so the button stops spinning: an empty ack
+    # (no toast text), nothing handed to the board.
+    query.answer.assert_called_once_with()
     adapter._handle_wb_tap.assert_not_called()
 
 

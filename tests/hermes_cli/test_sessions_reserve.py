@@ -95,11 +95,12 @@ def test_concurrent_reservations_are_distinct(tmp_path):
 
 
 def test_reserved_session_is_resumable_while_empty(db):
-    from hermes_cli.oneshot import _load_resume_target
-
+    # Upstream moved the oneshot resume to the gateway session store (``_load_resume_target`` is gone);
+    # the store contract it relies on stays: an empty reserved row resumes as itself, with no history.
     sid = db.reserve_session()
-    resolved, history, meta = _load_resume_target(db, sid)
-    assert resolved == sid and history == [] and meta["id"] == sid
+    assert db.resolve_resume_session_id(sid) == sid
+    assert db.get_messages_as_conversation(sid) == []
+    assert db.get_session(sid)["id"] == sid
 
 
 def _main(monkeypatch, capsys, argv):

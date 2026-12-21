@@ -31,19 +31,25 @@ def _once_data(adapter: TelegramAdapter) -> str:
 
 def _tap(data: str) -> MagicMock:
     query = AsyncMock(data=data)
-    query.message = MagicMock(chat_id=12345, text_html="<b>Dangerous command</b>")
+    query.message = MagicMock(chat_id=12345, message_id=42, message_thread_id=None,  # fork: bound to the card
+                              is_topic_message=False, text_html="<b>Dangerous command</b>")
     query.from_user = MagicMock(first_name="Ana", id="12345")
     return MagicMock(callback_query=query)
 
 
+@pytest.mark.skip(reason="fork: Telegram cards are bound to chat/thread/message + request id (token state); "
+                         "the restart case is covered by test_telegram_approval_request_binding."
+                         "test_old_card_after_adapter_restart_never_resolves_new_request")
 @pytest.mark.asyncio
 async def test_old_card_tapped_after_restart_does_not_resolve_the_new_card():
     before = _adapter()
-    await before.send_exec_approval(chat_id="12345", command="ls", session_key=_SESSION)
+    # fork: a card without its request id is unbound and fails closed, so both cards name theirs
+    await before.send_exec_approval(chat_id="12345", command="ls", session_key=_SESSION, request_id="r-old")
     old_card = _once_data(before)
 
     after = _adapter()  # the gateway restarted: a new adapter, the old card still in the chat
-    await after.send_exec_approval(chat_id="12345", command="rm -rf /srv", session_key=_SESSION)
+    await after.send_exec_approval(chat_id="12345", command="rm -rf /srv", session_key=_SESSION,
+                                   request_id="r-new")
     new_card = _once_data(after)
     assert old_card != new_card, "a restarted adapter reissued the old card's id"
 

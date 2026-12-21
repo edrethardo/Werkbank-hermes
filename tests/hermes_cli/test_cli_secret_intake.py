@@ -76,8 +76,9 @@ def test_chat_redacts_before_it_stages_the_turn():
     must run first. Structural, because chat() needs a live agent and terminal."""
     import inspect
     src = inspect.getsource(CLIChatTurnMixin.chat)
-    assert "self._chat_secret_intake(message)" in src
-    assert src.index("self._chat_secret_intake(message)") < src.index("self._chat_stage_user_message(agent, message)")
+    call = "CLIChatTurnMixin._chat_secret_intake(self, message)"  # class call: also on borrowed-method stubs
+    assert call in src
+    assert src.index(call) < src.index("self._chat_stage_user_message(agent, message)")
 
 
 def test_cli_no_secret_no_prompt():

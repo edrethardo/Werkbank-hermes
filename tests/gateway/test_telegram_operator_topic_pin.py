@@ -41,6 +41,12 @@ class _PinAdapter:
         self._create_dm_topic = AsyncMock(return_value=None)
         self.rename_dm_topic = AsyncMock()
 
+    def _discard_text_debounce(self, session_key):  # upstream: control commands drop pending debounce
+        pass
+
+    def _event_session_key(self, event):
+        return None
+
     def _get_dm_topic_info(self, chat_id, thread_id):
         if str(chat_id) != CHAT:
             return None

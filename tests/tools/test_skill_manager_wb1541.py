@@ -40,7 +40,7 @@ def _clean_env(monkeypatch):
 
 @contextmanager
 def _skills(root: Path):
-    with patch("tools.skill_manager_tool.SKILLS_DIR", root), \
+    with patch("tools.skills_tool.SKILLS_DIR", root), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[root]):
         yield
 

@@ -134,7 +134,9 @@ def test_async_dispatch_retains_and_releases_surface(crash):
         assert handle['status'] == 'dispatched'
         assert entered.wait(5)
         approval.unregister_gateway_notify(key)
-        assert approval._gateway_notify_cb(key) is notify
+        # Upstream lease (#133514): the finished turn's notifier is gone for everyone else; only the
+        # child's own context still reaches the chat through its lease (checked inside ``runner``).
+        assert approval._gateway_notify_cb(key) is None
         finish.set()
         assert inspected.wait(5)
         import time

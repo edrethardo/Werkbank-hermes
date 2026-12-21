@@ -70,4 +70,5 @@ async def test_old_picker_after_restart_cannot_answer_the_new_card(picker, monke
     await new._handle_callback_query(_tap(42, data), MagicMock())
     assert "12345" not in getattr(new, state_name)
     if picker == "choice":
-        selected.assert_awaited_once_with("12345", "high")
+        # fork (WB-1261): a callback that takes **kwargs also gets the tapping user's id
+        selected.assert_awaited_once_with("12345", "high", user_id="12345")

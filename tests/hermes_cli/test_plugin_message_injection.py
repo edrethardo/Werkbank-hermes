@@ -188,7 +188,6 @@ def test_gateway_injection_passes_host_owned_plugin_identity(tmp_path, monkeypat
     assert result is True
     injector.assert_called_once_with(
         session_key="agent:main:telegram:dm:42",
-        plugin_home=manager.home_path,
         content="[system] wake up",
         plugin_id="notify-plugin",
         plugin_home=manager.home_path,  # fork: werkbank-chat — the gateway checks the key's profile
@@ -269,7 +268,6 @@ def test_published_gateway_host_reaches_existing_and_future_profile_managers(tmp
         # The calling manager's immutable home, not the launch home, rides with the key.
         injector.assert_called_once_with(
             session_key="agent:secondary:telegram:dm:42",
-            plugin_home=secondary_manager.home_path,
             content="continue",
             plugin_id="notify-plugin",
             plugin_home=secondary_manager.home_path,  # the secondary profile, not the launch home

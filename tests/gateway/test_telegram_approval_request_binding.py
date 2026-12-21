@@ -23,12 +23,20 @@ def query(message_id=42):
                           from_user=SimpleNamespace(first_name='tester'))
 
 
+def _entry(rid):
+    # WB-1801: the real entry (upstream gives it authority/owner/card_deny_only); its card shows the
+    # whole command here, so an approve tap may resolve it.
+    from tools.approval_gateway_wait import _ApprovalEntry
+    entry = _ApprovalEntry({'request_id': rid})
+    entry.card_deny_only = False
+    return entry
+
+
 @pytest.mark.asyncio
 async def test_second_card_clicked_first_resolves_second_request_only():
     a = adapter()
     key = 'telegram:exact-card-test'
-    first = SimpleNamespace(event=threading.Event(), data={'request_id':'A'}, result=None)
-    second = SimpleNamespace(event=threading.Event(), data={'request_id':'B'}, result=None)
+    first, second = _entry('A'), _entry('B')
     with approval._lock:
         approval._gateway_queues[key] = [first,second]
     try:
