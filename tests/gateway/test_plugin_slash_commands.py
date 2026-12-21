@@ -539,7 +539,7 @@ async def test_board_skill_command_while_busy_takes_the_chat_busy_path():
         "api_call_count": 3, "max_iterations": 60, "current_tool": "terminal",
         "last_activity_ts": time.time(), "last_activity_desc": "terminal", "seconds_since_activity": 1.0}
     runner._running_agents[KEY] = agent
-    runner._running_agents_ts[KEY] = time.time() - 60
+    runner._session_state(KEY).turn.started_ts = time.time() - 60
     queued = []
     runner._queue_or_replace_pending_event = lambda key, ev: queued.append((key, ev))
 

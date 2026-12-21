@@ -195,9 +195,10 @@ def _view():
 
 
 def _run_view(node, view, snapshot, events, tmp_path):
-    code = view.read_text(encoding="utf-8").replace("export function", "function").replace(
-        "export const", "const")
-    script = tmp_path / "view_run.js"
+    code = view.read_text(encoding="utf-8").replace("export async function", "async function").replace(
+        "export function", "function").replace("export const", "const")
+    # .cjs: newer node (upstream's pinned 26.12) detects ES modules by syntax; the harness uses require().
+    script = tmp_path / "view_run.cjs"
     script.write_text("globalThis.document = globalThis.document || {};\n" + code + "\n" + NODE_RUN,
                       encoding="utf-8")
     proc = subprocess.run([node, str(script)], input=json.dumps({"snapshot": snapshot, "events": events}),

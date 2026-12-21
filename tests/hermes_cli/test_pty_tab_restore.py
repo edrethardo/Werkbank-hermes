@@ -75,7 +75,7 @@ def harness(monkeypatch, tmp_path):
         return bridge
 
     monkeypatch.setattr(_web_server_chat.PtyBridge, "spawn", staticmethod(fake_spawn))
-    monkeypatch.setattr(_web_server_chat, "_ws_auth_reason", lambda ws: (None, "test"))
+    monkeypatch.setattr(_web_server_chat, "_ws_auth_reason", lambda ws, **_kw: (None, "test"))
     monkeypatch.setattr(_web_server_chat, "_ws_host_origin_reason", lambda ws: None)
     monkeypatch.setattr(_web_server_chat, "_ws_client_reason", lambda ws: None)
     monkeypatch.setattr(_web_server_chat, "_build_sidecar_url", lambda channel: None)

@@ -42,7 +42,8 @@ def _entry(*, origin=True) -> SessionEntry:
 
 def _runner(entry: SessionEntry | None, adapter=None) -> GatewayRunner:
     runner = object.__new__(GatewayRunner)
-    runner.session_store = SimpleNamespace()
+    # The scheduler's synchronous profile check reads the store; dispatch reads the async facade.
+    runner.session_store = SimpleNamespace(lookup_by_session_key=lambda _key: None)
     runner._async_session_store = SimpleNamespace(
         _store=runner.session_store, lookup_by_session_key=AsyncMock(return_value=entry)
     )
@@ -109,7 +110,6 @@ async def test_plugin_context_routes_through_live_gateway_to_existing_session(
     runner._running = True
     runner._draining = False
     runner._background_tasks = set()
-    runner._queued_events = {}
     runner._is_user_authorized = MagicMock(return_value=True)
     adapter.set_busy_session_handler(runner._handle_active_session_busy_message)
 
@@ -135,7 +135,7 @@ async def test_plugin_context_routes_through_live_gateway_to_existing_session(
         await asyncio.sleep(0)
 
         assert adapter._pending_messages[entry.session_key] is pending_user_event
-        queued = runner._queued_events[entry.session_key][0]
+        queued = runner._session_state(entry.session_key).conversation.queued_events[0]
         assert pending_user_event.text == "human follow-up"
         assert pending_user_event.media_urls == ["human.jpg"]
         assert pending_user_event.allow_gateway_control is True
@@ -426,7 +426,6 @@ def test_scheduler_rejects_submission_failure(tmp_path):
     def _reject(coro, _target_loop, **_kwargs):
         submitted.append(coro)
         coro.close()
-        return None
 
     with patch("gateway.run.safe_schedule_threadsafe", side_effect=_reject), \
             patch("hermes_constants.get_routing_process_hermes_home", return_value=tmp_path):
@@ -538,7 +537,7 @@ async def test_two_injected_messages_with_distinct_ids_stay_separate_user_messag
         session_events._reset_for_tests()
 
     head = adapter._pending_messages[entry.session_key]
-    queued = runner._queued_events[entry.session_key]
+    queued = runner._session_state(entry.session_key).conversation.queued_events
     assert [head.text] + [e.text for e in queued] == ["erste", "zweite"]
     assert head.metadata["client_message_id"] == "wb-1"
     assert queued[0].metadata["client_message_id"] == "wb-2"
@@ -574,7 +573,7 @@ async def test_distinct_client_message_ids_never_share_a_pending_slot(tmp_path):
 
     assert adapter._pending_messages[entry.session_key] is first
     assert first.media_urls == ["a.jpg"]
-    assert runner._queued_events[entry.session_key] == [second]
+    assert runner._session_state(entry.session_key).conversation.queued_events == [second]
 
 
 @pytest.mark.asyncio
@@ -773,7 +772,7 @@ async def test_photo_follow_ups_without_client_message_id_still_merge(tmp_path):
 
     assert adapter._pending_messages[entry.session_key] is first
     assert first.media_urls == ["a.jpg", "b.jpg"]
-    assert not runner._queued_events.get(entry.session_key)
+    assert not runner._session_state(entry.session_key).conversation.queued_events
 
 
 @pytest.mark.asyncio
@@ -888,8 +887,46 @@ async def test_plugin_context_media_reach_the_live_gateway_as_a_photo_event(tmp_
         await asyncio.sleep(0)
         runner._clear_plugin_message_injector()
 
-    held = [adapter._pending_messages.get(entry.session_key)] + list(runner._queued_events.get(entry.session_key, []))
+    held = [adapter._pending_messages.get(entry.session_key)] + list(runner._session_state(entry.session_key).conversation.queued_events)
     event = next(e for e in held if e is not None and e.metadata.get("client_message_id") == "wb-9")
     assert event.message_type == MessageType.PHOTO
     assert event.media_urls == [str(image)] and event.media_types == ["image/png"]
     assert event.text == "was siehst du?" and event.internal is True
+
+
+@pytest.mark.asyncio
+async def test_under_a_session_authority_injection_enters_the_durable_fifo(monkeypatch):
+    """With an authority serving the scope, a plugin turn is committed as a trusted producer
+    admission into the session's FIFO; it never runs on the in-process adapter lane, and a
+    refused admission is reported as not routed instead of falling back to that lane."""
+    import gateway.session_authorities as authorities
+    from hermes_state_runtime import RuntimeStoreError
+
+    adapter = SimpleNamespace(handle_message=AsyncMock())
+    entry = _entry()
+    runner = _runner(entry, adapter)
+    authority = SimpleNamespace(admit_automation=AsyncMock())
+    monkeypatch.setattr(authorities, "active_authority", lambda _runner: authority)
+
+    assert await runner._dispatch_plugin_message_injection(
+        session_key=entry.session_key, content="check the deployment", plugin_id="notify-plugin") is True
+    adapter.handle_message.assert_not_awaited()
+    admitted_adapter, event, identity = authority.admit_automation.await_args.args
+    assert admitted_adapter is adapter and event.internal is True and event.message_id == identity
+    # fork (WB-1801): the plugin descriptor rides the producer admission (session_automation).
+    assert event.metadata == {"gateway_session_key": entry.session_key, "gateway_session_id": entry.session_id,
+                              "hermes_plugin_id": "notify-plugin", "hermes_plugin_injection": True}
+    assert event.text == "check the deployment" and "notify-plugin" in identity
+
+    authority.admit_automation.side_effect = RuntimeStoreError("not_found")
+    # fork (WB-1801): a route with no committed human message yet (a chat untouched since the authority
+    # took over) keeps the in-process lane the turn took before, instead of refusing the owner's message.
+    assert await runner._dispatch_plugin_message_injection(
+        session_key=entry.session_key, content="again", plugin_id="notify-plugin") is True
+    adapter.handle_message.assert_awaited_once()
+    assert adapter.handle_message.await_args.args[0].metadata["hermes_plugin_injection"] is True
+    adapter.handle_message.reset_mock()
+    authority.admit_automation.side_effect = RuntimeStoreError("admission_conflict")
+    assert await runner._dispatch_plugin_message_injection(
+        session_key=entry.session_key, content="again", plugin_id="notify-plugin") is False
+    adapter.handle_message.assert_not_awaited()

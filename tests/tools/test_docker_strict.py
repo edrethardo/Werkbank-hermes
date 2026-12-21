@@ -38,7 +38,7 @@ def test_strict_only_explicit_mounts_env_and_nonroot(docker_calls, tmp_path, mon
         pytest.fail("implicit host access")
     monkeypatch.setattr(docker, "_readonly_skill_mount_args", forbidden)
     monkeypatch.setattr(docker, "_egress_proxy_args_for_docker", forbidden)
-    monkeypatch.setattr(docker, "_load_hermes_env_vars", forbidden)
+    monkeypatch.setattr(docker, "load_hermes_env_vars", forbidden)
     monkeypatch.setattr(docker.DockerEnvironment, "_attach_existing_container", forbidden)
     monkeypatch.setenv("WB855_IMPLICIT_SECRET", "dummy-not-a-credential")
     env = docker.DockerEnvironment("test-image", strict=True, volumes=[f"{tmp_path}:/workspace:rw"],

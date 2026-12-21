@@ -120,12 +120,16 @@ def test_importing_gateway_run_does_not_make_a_cli_the_gateway(gateway_run, monk
 
 
 def test_start_gateway_sets_the_process_marker(gateway_run, monkeypatch):
-    """The marker is set at the very top of start_gateway(), before the runner resolves plugins."""
+    """The marker is set at the very top of start_gateway(), before the runner resolves plugins.
+    WB-1801: ``start_gateway`` is upstream's facade to ``run_bootstrap.start_gateway`` (which builds the
+    runner), so the marker must come before that hand-over."""
     import inspect
 
     src = inspect.getsource(gateway_run.start_gateway)
-    first_load = src.index("GatewayRunner(config)")
+    first_load = src.index("from gateway.run_bootstrap import start_gateway")
     assert 0 < src.index("_GATEWAY_PROCESS_STARTED = True") < first_load
+    import gateway.run_bootstrap as bootstrap
+    assert "GatewayRunner(" in inspect.getsource(bootstrap)
 
 
 def test_gateway_status_path_opens_no_port(gateway_run, tmp_path, monkeypatch, fresh_runtime):

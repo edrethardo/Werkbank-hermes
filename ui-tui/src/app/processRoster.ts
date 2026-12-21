@@ -107,7 +107,7 @@ export function applyProcessOutput(processId: string, chunk: string, nowMs = Dat
   }, LIVE_FLUSH_MS)
 }
 
-const REASON_STATUS: Record<string, ProcessRow['status']> = { failed_start: 'failed', killed: 'killed', lost: 'lost' }
+const REASON_STATUS: Record<string, ProcessRow['status']> = { killed: 'killed', lost: 'lost' }
 
 export const processStatus = (entry: ProcessEntry): ProcessRow['status'] => {
   if (entry.status !== 'exited') {

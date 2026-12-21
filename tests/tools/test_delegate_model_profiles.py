@@ -70,7 +70,7 @@ def _run(cfg, tasks, *, runtime=None):
     """Synchronous delegate_task with a fake AIAgent; returns (result_json, AIAgent kwargs list, resolver mock)."""
     built = []
     resolver = MagicMock(side_effect=lambda requested=None, target_model=None, **_: dict(runtime or FAKE_ANTHROPIC_RUNTIME))
-    with patch("tools.delegate_tool._load_config", return_value=cfg), \
+    with patch("tools.delegate_tool_config._load_config", return_value=cfg), \
             patch("run_agent.AIAgent", side_effect=_child_factory(built)), \
             patch("hermes_cli.runtime_provider.resolve_runtime_provider", resolver):
         out = json.loads(delegate_task(tasks=tasks, parent_agent=_parent()))
@@ -86,14 +86,14 @@ def _task_props(overrides):
 
 def test_schema_hides_model_profile_without_configured_models():
     for cfg in ({}, {"models": {}}, {"models": None}, {"models": "not-a-map"}):
-        with patch("tools.delegate_tool._load_config", return_value=cfg):
+        with patch("tools.delegate_tool_config._load_config", return_value=cfg):
             assert "model_profile" not in _task_props(_build_dynamic_schema_overrides()), cfg
     # The static schema never advertises it either.
     assert "model_profile" not in DELEGATE_TASK_SCHEMA["parameters"]["properties"]["tasks"]["items"]["properties"]
 
 
 def test_schema_offers_configured_profile_names_as_enum():
-    with patch("tools.delegate_tool._load_config", return_value={"models": MODELS}):
+    with patch("tools.delegate_tool_config._load_config", return_value={"models": MODELS}):
         props = _task_props(_build_dynamic_schema_overrides())
     assert props["model_profile"]["type"] == "string"
     assert props["model_profile"]["enum"] == ["schnell", "stark"]
@@ -128,7 +128,7 @@ def test_unresolvable_profile_provider_fails_before_any_spawn():
     def boom(**_):
         raise RuntimeError("no key for anthropic")
     built = []
-    with patch("tools.delegate_tool._load_config", return_value={"models": MODELS}), \
+    with patch("tools.delegate_tool_config._load_config", return_value={"models": MODELS}), \
             patch("run_agent.AIAgent", side_effect=_child_factory(built)), \
             patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=boom):
         out = json.loads(delegate_task(
@@ -246,7 +246,7 @@ def test_live_transcript_names_the_profile_model(tmp_path):
         seen["paths"] = [getattr(c, "_live_transcript_path", None) for (_, _, c) in children]
         return children, err
 
-    with patch("tools.delegate_tool._load_config", return_value={"models": MODELS}), \
+    with patch("tools.delegate_tool_config._load_config", return_value={"models": MODELS}), \
             patch("run_agent.AIAgent", side_effect=_child_factory(built)), \
             patch("tools.delegate_tool._build_children", side_effect=spy), \
             patch("tools.delegate_tool._parent_live_home", return_value=tmp_path), \
@@ -281,7 +281,7 @@ def test_running_registry_lists_the_profile_model():
         )[1]
         return child
 
-    with patch("tools.delegate_tool._load_config", return_value={"models": MODELS}), \
+    with patch("tools.delegate_tool_config._load_config", return_value={"models": MODELS}), \
             patch("run_agent.AIAgent", side_effect=factory), \
             patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                   side_effect=lambda **_: dict(FAKE_ANTHROPIC_RUNTIME)):
@@ -296,7 +296,8 @@ def test_async_completion_model_label_follows_profile_children():
     from tools.delegate_tool_dispatch import _unit_model_label
     unit = SimpleNamespace(creds={"model": None})
     plain = MagicMock(model="anthropic/claude-sonnet-4")
-    assert _unit_model_label(unit, [plain]) is None  # today's behaviour: call-wide route
+    # WB-1801: upstream names the model an inheriting child runs on instead of a blank call-wide route.
+    assert _unit_model_label(unit, [plain]) == "anthropic/claude-sonnet-4"
     pinned = MagicMock(model="claude-sonnet-fake")
     pinned._delegate_model_profile = "schnell"
     assert _unit_model_label(unit, [pinned, plain]) == "claude-sonnet-fake, anthropic/claude-sonnet-4"

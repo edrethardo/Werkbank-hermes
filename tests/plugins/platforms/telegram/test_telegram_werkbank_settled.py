@@ -53,8 +53,11 @@ def make_adapter():
 
 
 def pend(rid, **data):
-    entry = SimpleNamespace(event=threading.Event(), data={"request_id": rid, **data}, result=None,
-                            reason=None, decided_by=None)
+    # WB-1801: the real entry (upstream gives it authority/owner/card_deny_only); its card shows the whole
+    # command here, so an approve tap may resolve it (``restrict_gateway_approval_card_to_deny(False)``).
+    from tools.approval_gateway_wait import _ApprovalEntry
+    entry = _ApprovalEntry({"request_id": rid, **data})
+    entry.card_deny_only = False
     with approval._lock:
         approval._gateway_queues.setdefault(KEY, []).append(entry)
     return entry

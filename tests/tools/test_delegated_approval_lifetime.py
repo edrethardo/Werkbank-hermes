@@ -106,14 +106,23 @@ def test_async_dispatch_retains_and_releases_surface(crash):
     from tools import async_delegation as ad
     key = 'telegram:dispatch-lease-test'
     entered, finish, inspected = threading.Event(), threading.Event(), threading.Event()
-    notify = lambda data: None
+    delivered = []
+
+    def notify(data):
+        delivered.append(data)
+    # WB-1801: upstream's dispatch lease (tools/approval_notify_lease.py) keeps the transport the gateway
+    # turn runner publishes as ``background_notify``; the child's prompt still reaches it after the turn.
+    notify.background_notify = notify
     ad._reset_for_tests()
     approval.register_gateway_notify(key, notify)
 
     def runner():
         entered.set()
         assert finish.wait(5)
-        assert approval._gateway_notify_cb(key) is notify
+        cb = approval._gateway_notify_cb(key)
+        assert cb is not None
+        cb({'probe': 1})
+        assert delivered[-1] == {'probe': 1}
         inspected.set()
         if crash:
             raise RuntimeError('test crash')

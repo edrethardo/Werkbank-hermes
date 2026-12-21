@@ -77,7 +77,7 @@ def _factory(built, results_by_provider=None, agents=None):
 def _run(cfg, tasks, *, results_by_provider=None, parent=None, agents=None):
     built = []
     resolver = MagicMock(side_effect=lambda requested=None, target_model=None, **_: dict(RUNTIMES[requested]))
-    with patch("tools.delegate_tool._load_config", return_value=cfg), \
+    with patch("tools.delegate_tool_config._load_config", return_value=cfg), \
             patch("run_agent.AIAgent", side_effect=_factory(built, results_by_provider, agents)), \
             patch("hermes_cli.runtime_provider.resolve_runtime_provider", resolver):
         out = json.loads(delegate_task(tasks=tasks, parent_agent=parent or _parent()))
@@ -385,12 +385,12 @@ def _props():
 
 
 def test_schema_offers_auto_difficulty_and_confidential_only_with_auto_config():
-    with patch("tools.delegate_tool._load_config", return_value=_cfg()):
+    with patch("tools.delegate_tool_config._load_config", return_value=_cfg()):
         props = _props()
     assert "auto" in props["model_profile"]["enum"]
     assert props["schwierigkeit"]["enum"] == ["leicht", "mittel", "schwer"]
     assert props["vertraulich"]["type"] == "boolean"
-    with patch("tools.delegate_tool._load_config", return_value={"models": MODELS}):
+    with patch("tools.delegate_tool_config._load_config", return_value={"models": MODELS}):
         props = _props()
     assert "auto" not in props["model_profile"]["enum"]
     assert "schwierigkeit" not in props and "vertraulich" not in props
@@ -561,7 +561,7 @@ def _run_unit_async(batch, agents, seen):
             async_delegation._records["d-auto-1"] = {"delegation_id": "d-auto-1", "model": seen["model"],
                                                     "status": "running"}
         try:
-            with patch("tools.delegate_tool._load_config", return_value=_cfg()), \
+            with patch("tools.delegate_tool_config._load_config", return_value=_cfg()), \
                     patch("run_agent.AIAgent", side_effect=_factory([], {}, agents)), \
                     patch("hermes_cli.runtime_provider.resolve_runtime_provider", resolver):
                 result = seen["runner"]()

@@ -95,7 +95,7 @@ def _delegate(cfg, tasks, run_conversation=None):
         child.run_conversation.side_effect = run
         built.append(kwargs)
         return child
-    with patch("tools.delegate_tool._load_config", return_value=cfg), \
+    with patch("tools.delegate_tool_config._load_config", return_value=cfg), \
             patch("run_agent.AIAgent", side_effect=make):
         out = json.loads(delegate_task(tasks=tasks, parent_agent=parent))
     assert "error" not in out, out
