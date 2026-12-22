@@ -19,7 +19,7 @@ _SESSION = "agent:main:telegram:dm:12345"
 def _adapter() -> TelegramAdapter:
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="t", extra={}))
     adapter._bot = AsyncMock()
-    adapter._bot.send_message = AsyncMock(return_value=MagicMock(message_id=42))
+    adapter._bot.send_message = AsyncMock(return_value=MagicMock(message_id=42, message_thread_id=None))
     adapter._app = MagicMock()
     return adapter
 
@@ -37,9 +37,6 @@ def _tap(data: str) -> MagicMock:
     return MagicMock(callback_query=query)
 
 
-@pytest.mark.skip(reason="fork: Telegram cards are bound to chat/thread/message + request id (token state); "
-                         "the restart case is covered by test_telegram_approval_request_binding."
-                         "test_old_card_after_adapter_restart_never_resolves_new_request")
 @pytest.mark.asyncio
 async def test_old_card_tapped_after_restart_does_not_resolve_the_new_card():
     before = _adapter()
