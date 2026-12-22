@@ -20,12 +20,13 @@ import time
 import urllib.parse
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import approvals, kontext, snapshot
 from . import ansichten as ansichten_mod  # fork: WB-1471 (GET …/ansicht/{id})
 from . import rootfreigabe as rootfreigabe_mod  # fork: WB-1486 (…/root/{id})
 from . import commands as commands_mod
+from . import dropped as dropped_mod
 from . import mirror as mirror_mod
 from . import outbox as outbox_mod
 from . import subagents as subagents_mod
@@ -141,7 +142,8 @@ class WerkbankServer:
                  max_streams: int = MAX_STREAMS,
                  max_connections: int = MAX_CONNECTIONS, max_authenticated: int = MAX_AUTHENTICATED,
                  header_deadline: float = HEADER_DEADLINE_S, uploads: Any = None, outbox: Any = None,
-                 snapshots: Any = None, ansichten: Any = None) -> None:  # fork: WB-1471 ansichten
+                 snapshots: Any = None, ansichten: Any = None,  # fork: WB-1471 ansichten
+                 dropped: Any = None) -> None:
         if not key or any(c.isspace() for c in key):
             raise ValueError("unusable key")
         self._wanted = ("Bearer " + key).encode("utf-8")
@@ -161,6 +163,9 @@ class WerkbankServer:
             buffers.outbox = outbox
         if uploads is not None and getattr(buffers, "uploads", None) is None:
             buffers.uploads = uploads       # WB-1801: ``user.dropped`` unbinds the message's uploads
+        self.dropped = dropped              # WB-1825: dropped.Dropped, None = dropped messages are not kept
+        if dropped is not None and getattr(buffers, "dropped", None) is None:
+            buffers.dropped = dropped
         self.snapshots = snapshots          # WB-1319: the context editor's snapshot folder, None = off
         self.ansichten = ansichten          # WB-1471: ansichten.Ablage — chat views, attached sessions
         self.open_streams = 0
@@ -234,18 +239,19 @@ class WerkbankServer:
         return self._closing.is_set()
 
 
-def _secret_intake(key: str, text: str) -> str:
+def _secret_intake(key: str, text: str) -> Tuple[str, bool]:
     """The board text with every secret replaced (``agent/secret_intake.py``); unchanged when the core
-    has no intake (older Hermes) or ``security.secret_intake`` is off."""
+    has no intake (older Hermes) or ``security.secret_intake`` is off. ``False``: the scan failed, the
+    text may still hold a secret (WB-1825: it is not kept)."""
     try:
         from agent import secret_intake
     except Exception:
-        return text
+        return text, False
     try:
-        return secret_intake.intake(text, key, surface="werkbank").text
+        return secret_intake.intake(text, key, surface="werkbank").text, True
     except Exception:
         logger.warning("werkbank: secret intake failed (text not logged)", exc_info=False)
-        return text
+        return text, False
 
 
 def with_attachments(uploads, key: str, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -378,6 +384,10 @@ def _handler(app: WerkbankServer):
                     body = snapshot.build(app.buffers, app.host, key)
                     if body is None:
                         return self._refuse(404, "unknown session", "Diese Sitzung ist nicht (mehr) aufgelöst.")
+                    if app.dropped is not None:          # WB-1825: accepted, never run, not decided yet
+                        app.dropped.ran(key, [m.get("client_message_id") for m in body.get("messages") or []
+                                              if m.get("db_id") is not None])
+                        body["dropped"] = app.dropped.public(key, app.uploads)
                     if app.uploads is not None:
                         for message in body.get("messages") or []:
                             found = app.uploads.attachments(key, message.get("client_message_id"))
@@ -795,7 +805,8 @@ def _handler(app: WerkbankServer):
         # -- DELETE -----------------------------------------------------------------------------
         def do_DELETE(self):  # noqa: N802
             """WB-1174: ``DELETE /v1/s/{key}/uploads/{id}`` — an unsent attachment of THIS session
-            goes (the board chip's ✕). No body; a sent one stays (409)."""
+            goes (the board chip's ✕). No body; a sent one stays (409). WB-1825: ``…/dropped/{id}`` —
+            the owner discards a dropped message."""
             if not self._auth():
                 return
             if (self.headers.get("Content-Length") or "0").strip() != "0" or self.headers.get("Transfer-Encoding"):
@@ -804,11 +815,13 @@ def _handler(app: WerkbankServer):
             self._in_time()
             try:
                 parts = urllib.parse.urlsplit(self.path).path.split("/")[1:]
-                if len(parts) != 5 or parts[:2] != ["v1", "s"] or parts[3] != "uploads":
+                if len(parts) != 5 or parts[:2] != ["v1", "s"] or parts[3] not in ("uploads", "dropped"):
                     return self._refuse(404, "not found", "Unbekannter Pfad.")
                 key = self._session(parts)
                 if key is None:
                     return
+                if parts[3] == "dropped":
+                    return self._discard_dropped(key, urllib.parse.unquote(parts[4]))
                 upload_id = urllib.parse.unquote(parts[4])
                 if not uploads_mod.ID_RE.fullmatch(upload_id):
                     return self._refuse(400, "bad upload id", "Ungültige Anhang-ID.")
@@ -827,6 +840,17 @@ def _handler(app: WerkbankServer):
                     self._refuse(500, "internal", "Interner Fehler im Hermes-Plugin werkbank.")
                 except Exception:
                     pass
+
+        def _discard_dropped(self, key: str, cmid: str):
+            if not ID_RE.fullmatch(cmid):
+                return self._refuse(400, "bad client_message_id", "Ungültige Nachrichten-ID.")
+            files = app.dropped.discard(key, cmid) if app.dropped is not None else None
+            if files is None:
+                return self._refuse(404, "unknown message", "Diese Nachricht wartet hier nicht (mehr) auf dich.")
+            for upload_id in files if app.uploads is not None else ():
+                app.uploads.discard(key, upload_id)       # already bound to another message: stays
+            logger.info("werkbank: dropped message discarded")
+            self._json(200, {"discarded": cmid})
 
         def _answer(self, key: str, kind: str, item_id: str, body: Dict[str, Any]):
             """WB-1129: one approval / clarify prompt of THIS session, by its exact id."""
@@ -956,16 +980,34 @@ def _handler(app: WerkbankServer):
             if not app.buffers.accept_id(key, cmid, awaits_event=awaits):
                 return self._refuse(409, "duplicate", "Diese Nachricht wurde schon angenommen.",
                                     accepted=False)
+            # WB-1825: a message the gateway dropped, sent again: exactly one device gets it through
+            if app.dropped is not None and app.dropped.take(key, cmid) == dropped_mod.GONE:
+                app.buffers.release_id(key, cmid)
+                return self._refuse(409, "duplicate", "Diese Nachricht wurde schon erneut gesendet oder verworfen.",
+                                    accepted=False)
+            status, payload = 500, {}
+            try:
+                status, payload = self._deliver(key, text, cmid, ids, command)
+            finally:
+                if app.dropped is not None:
+                    app.dropped.settle(key, cmid, status == 200)
+            self._json(status, payload)
+
+        def _deliver(self, key: str, text: str, cmid: str, ids: Optional[List[str]],
+                     command: bool) -> Tuple[int, Dict[str, Any]]:
+            """The reserved message *cmid* to the gateway: ``(status, answer)``."""
             files = []
-            if has_files:
+            if ids is not None:
                 try:
                     files = app.uploads.bind(key, cmid, ids)
                 except uploads_mod.UploadError as e:
                     app.buffers.release_id(key, cmid)
-                    return self._refuse(e.status, e.error, e.grund, accepted=False)
+                    return e.status, {"error": e.error, "grund": e.grund, "accepted": False}
             # WB-1212: secrets become placeholders before the mirror, the inject and the event stream see
             # the text; the gateway offers the vault card for them (same session key, not yet offered).
-            text = _secret_intake(key, text)
+            text, masked = _secret_intake(key, text)
+            if app.dropped is not None and not command:      # before the inject: a drop can be faster
+                app.dropped.remember(key, cmid, text if masked else None, files)
             # WB-1148: the mirror goes out FIRST, so its Telegram message id can be the reply anchor of
             # Hermes' answer — and only when the gateway can take the message at all (host pre-check).
             # A mirror that fails or is slow (host.MIRROR_WAIT_S) leaves no anchor.
@@ -1000,10 +1042,10 @@ def _handler(app: WerkbankServer):
                     except Exception:
                         logger.info("werkbank: mirror line not taken back")
                 logger.info("werkbank: message refused by the gateway (session known, text not logged)")
-                return self._refuse(503, "not accepted",
-                                    "Hermes hat die Nachricht nicht angenommen (Gateway nicht bereit oder "
-                                    "allow_gateway_injection fehlt).", accepted=False)
-            self._json(200, {"accepted": True})
+                return 503, {"error": "not accepted", "accepted": False,
+                             "grund": "Hermes hat die Nachricht nicht angenommen (Gateway nicht bereit oder "
+                                      "allow_gateway_injection fehlt)."}
+            return 200, {"accepted": True}
 
         def _stop(self, key: str):
             result = app.host.interrupt(key)

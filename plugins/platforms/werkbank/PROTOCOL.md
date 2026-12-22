@@ -43,7 +43,7 @@ WB-1126 event types, the WB-1132 field names and snapshot obligations). The boar
 | type | id | payload |
 |---|---|---|
 | `user.message` | client_message_id, else platform message id | `delivery` (`turn`\|`nachgeschoben`\|`eingereiht`), `text`, `client_message_id`, `message_id`, `internal`, `media_count`, optional `merged_into`, `interrupt`, `synthetic` (`goal_kickoff`\|`goal_continuation`), `injected_by` (the injecting plugin's id for a plugin injection, also without `client_message_id` — WB-1182), `attachments` (WB-1174, plugin: a board message's uploads `[{id, name, type, size, kind}]`) |
-| `user.dropped` | client_message_id | WB-1801: a message the board got `accepted: true` for will never run — `client_message_id`, `reason` (`reset`: `/new` while it waited; `not_started`: its start ended before the turn, e.g. a `/stop` right then or the session limit; `start_timeout`: 120 s without a turn, the start was cancelled; `not_routed`: the chat's adapter, permission or session is gone, or the core refused it; `error`; `spool_failed`). The id and its uploads are free again: the board may send the same `client_message_id` once more |
+| `user.dropped` | client_message_id | WB-1801: a message the board got `accepted: true` for will never run — `client_message_id`, `reason` (`reset`: `/new` while it waited; `not_started`: its start ended before the turn, e.g. a `/stop` right then or the session limit; `start_timeout`: 120 s without a turn, the start was cancelled; `not_routed`: the chat's adapter, permission or session is gone, or the core refused it; `error`; `spool_failed`). The id and its uploads are free again: the board may send the same `client_message_id` once more. The event carries no text; the message itself stands in the snapshot's `dropped` (WB-1825) |
 | `turn.start` | turn id | `message_id`, `run_generation` |
 | `text.delta` | – (parent = turn) | `text` |
 | `text.interim` | – | `text`, `already_streamed` |
@@ -207,6 +207,20 @@ listeners that do not know the type ignore it.
   lists the files under the text (`📷 name (size)` / `📎 …`) and, once the message is accepted, posts each
   image as a photo replying to the mirror. A refused message frees its uploads again. Without
   `attachments` the request and its handling are exactly the text message above.
+* **Dropped messages (WB-1825, `dropped.py`).** A message the gateway dropped (`user.dropped`) is kept by
+  the plugin until the owner decides, and is in every snapshot's `dropped` (see „Snapshot“), across a
+  gateway restart, a new epoch and `/new`. Two ways out, each final for every device:
+  - **sent again**: `POST …/messages` with the SAME `client_message_id`. It leaves `dropped` as soon as
+    the send starts; a refusal (`400`, `503`) puts it back. Exactly one send gets through: any later one
+    is `409`, also after a gateway restart — a `409` never starts a turn, the client reloads the snapshot.
+    Dropped once more, it is in `dropped` again and may be sent again. A gateway that dies during the send
+    shows it again with `reason: error` (it may have arrived: look first).
+  - **discarded**: `DELETE /v1/s/{key}/dropped/{client_message_id}` (no body, else `400`) →
+    `{discarded: id}`; its unsent uploads go too. Unknown, another session's, already sent again or
+    discarded: `404`. A later send with that id: `409`.
+  A message that did reach the session after all (a `user.message` or a history row with its id) leaves
+  `dropped` by itself. No event tells other clients that an entry left; their next snapshot does.
+  Slash commands are never kept.
 * `POST /v1/s/{key}/stop` → `{stopped: bool}` via `ctx.interrupt_session(key)` (`false`: nothing
   running or refused). Without that API (core before WB-1127): `501` with `grund`.
 * `POST /v1/s/{key}/approvals/{request_id} {choice: once|session|always|deny}` →
@@ -454,9 +468,18 @@ raw tags. Now:
  "pending_approvals": [approval.request payload], "pending_clarify": [clarify.request payload + awaiting_text],
  "pending_choices": [choice.request payload],
  "subagents": [{"id", "parent_id", "status", "goal?", "model?", "provider?", …}],
+ "dropped": [{"client_message_id", "text": "…|null", "reason", "ts", "dropped_at",
+              "attachments": [{"id", "name", "type", "size", "kind", "poster?", "available"}]}],
  "session": {"model", "context_percent", "tool_count", "errors", "provider?", "context_tokens?",
              "context_length?", "compression_threshold?"}}
 ```
+
+* **`dropped` (WB-1825)** is always there (`[]` when nothing waits); a plugin before WB-1825 has no such
+  field, that is how a client knows. Oldest drop first; `ts` (sent) and `dropped_at` are epoch seconds.
+  `text` is the masked text (the secret intake's placeholders, as Hermes got it), `null` when Hermes could
+  not mask it or it fell to the size limit: then only discarding is left. `available: false`: that upload is
+  gone (unsent uploads live 1 h and not across a restart); a resend must leave it out. Limits: 50 messages
+  and 1 MiB of text per session (the oldest lose their text, a text is never cut), 14 days, 64 sessions.
 
 * **Fits the stream:** `epoch`/`seq` are read first, the history after; continue with
   `events?epoch=<epoch>&after=<seq>`. Something written in between may come once more as an event;

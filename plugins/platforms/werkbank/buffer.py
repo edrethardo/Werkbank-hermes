@@ -139,6 +139,7 @@ class Buffers:
         self._clock = clock
         self.closed = False
         self.outbox: Any = None              # WB-1321: outbox.Outbox — files of Hermes' replies
+        self.dropped: Any = None             # WB-1825: dropped.Dropped — keeps them until the owner decides
         self.uploads: Any = None             # WB-1801: uploads.Uploads — a dropped message frees its files
 
     def _with_files(self, event: Any) -> Any:
@@ -356,6 +357,12 @@ class Buffers:
         """``on_gateway_session_event`` subscriber. Never raises, never logs a text."""
         if not isinstance(event, dict):
             return
+        self._on_event(event)
+        if (self.dropped is not None and event.get("type") == "user.dropped"
+                and event.get("origin") == self.plugin_id and isinstance(event.get("session_key"), str)):
+            self.dropped.save(event["session_key"])          # WB-1825: the file write, outside :attr:`cond`
+
+    def _on_event(self, event: Dict[str, Any]) -> None:
         event = self._with_files(event)        # WB-1321
         key = event.get("session_key")
         if not isinstance(key, str):
@@ -367,11 +374,18 @@ class Buffers:
             wants_mark = buf is not None and (type_ in _MARKED or (event_sid is not None
                                                                    and event_sid not in buf.observed))
         mark = self._mark(key, event_sid or (buf.session_id if buf else None)) if wants_mark else None
+        payload = dict(event.get("payload") or {})
+        own, cmid = event.get("origin") == self.plugin_id, payload.get("client_message_id")
+        if self.dropped is not None and own and type_ == "user.message" and cmid:
+            self.dropped.ran(key, [cmid])    # WB-1825: it did reach the session after all
         with self.cond:
+            if self.dropped is not None and own and type_ == "user.dropped":
+                # WB-1825: kept also when the chat left the ring buffers or the gateway is stopping, and
+                # before the id is free (below): a resend finds the entry
+                self.dropped.drop(key, cmid, payload.get("reason"))
             buf = self._sessions.get(key)
             if buf is None or self.closed:
                 return                       # not asked for by the board: not buffered
-            payload = dict(event.get("payload") or {})
             if type_ == "overflow":
                 self._new_epoch(buf, "overflow")
                 last = payload.get("last_seq")
