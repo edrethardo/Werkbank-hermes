@@ -22,11 +22,12 @@ platform plugin's id is its path, ``platforms/werkbank``); this module does not 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Mapping
 
 ENTRY = "werkbank"
+GATE_ENTRY = "platforms/werkbank"
 DEFAULT_PORT = 8767
 BOARD_PORT = 8765
 
@@ -39,6 +40,7 @@ class Settings:
     mirror_name: str = ""
     problem: str = ""
     werkbank_pfad: str = ""        # WB-1543: the Werkbank checkout (for `wissen_suchen`)
+    misplaced: bool = False        # WB-1801: ``enabled`` stands only under ``platforms/werkbank``
 
 
 def _load(home: Path) -> Mapping[str, Any]:
@@ -89,4 +91,9 @@ def from_entry(entry: Any) -> Settings:
 def read(home: Path) -> Settings:
     cfg: Dict[str, Any] = dict(_load(home))
     entries = ((cfg.get("plugins") or {}) if isinstance(cfg.get("plugins"), Mapping) else {}).get("entries")
-    return from_entry(entries.get(ENTRY) if isinstance(entries, Mapping) else None)
+    if not isinstance(entries, Mapping):
+        return Settings()
+    own, gate = entries.get(ENTRY), entries.get(GATE_ENTRY)
+    misplaced = (isinstance(gate, Mapping) and _bool(gate.get("enabled"), False)
+                 and not (isinstance(own, Mapping) and "enabled" in own))
+    return replace(from_entry(own), misplaced=misplaced)

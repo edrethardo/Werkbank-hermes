@@ -1904,6 +1904,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         with suppress(Exception):
             from gateway.shutdown_flush import flush_pending_to_file
             flush_pending_to_file(dict(self._pending_messages), reason="shutdown")
+        with suppress(Exception):  # fork: werkbank-chat (WB-1801) — plugin messages still waiting for the lane
+            self._spool_accepted()
         # The overflow FIFO tail lives in SessionState.conversation.queued_events — flush it too.
         with suppress(Exception):
             from gateway.shutdown_flush import flush_overflow_to_file

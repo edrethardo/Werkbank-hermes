@@ -139,6 +139,7 @@ class Buffers:
         self._clock = clock
         self.closed = False
         self.outbox: Any = None              # WB-1321: outbox.Outbox — files of Hermes' replies
+        self.uploads: Any = None             # WB-1801: uploads.Uploads — a dropped message frees its files
 
     def _with_files(self, event: Any) -> Any:
         """WB-1321: a reply's ``MEDIA:`` files go to the outbox (a COPY of the event carries their
@@ -320,6 +321,17 @@ class Buffers:
             except ValueError:
                 pass
 
+    def _dropped(self, buf: SessionBuffer, client_message_id: Any) -> None:
+        """WB-1801 ``user.dropped``: an accepted message will never run. Under :attr:`cond`, before the
+        event is readable: whoever sees it may send the id again, and no snapshot shows it as waiting."""
+        if not isinstance(client_message_id, str) or not client_message_id:
+            return
+        buf.accepted_ids.pop(client_message_id, None)
+        buf.recent_users = deque((u for u in buf.recent_users
+                                  if u.get("client_message_id") != client_message_id), maxlen=_RECENT_USERS)
+        if self.uploads is not None:
+            self.uploads.release(buf.session_key, client_message_id)
+
     def set_context(self, session_key: str, numbers: Dict[str, Any], *, source: str = "") -> None:
         """WB-1319: context numbers the plugin learned outside a turn end — a compression it ran.
 
@@ -389,6 +401,8 @@ class Buffers:
             origin = event.get("origin")
             if origin == self.plugin_id:
                 origin = "werkbank"          # the board's name for itself (hermes_view.js HV_ORIGINS)
+            if type_ == "user.dropped" and event.get("origin") == self.plugin_id:     # WB-1801
+                self._dropped(buf, payload.get("client_message_id"))
             self._track(buf, type_, id_, event.get("parent_id"), payload)
             if type_ == "approval.request" and not payload.get("subagent_id"):
                 sub = self._subagent_of(buf, payload.get("child_session_id"))

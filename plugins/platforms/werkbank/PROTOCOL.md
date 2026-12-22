@@ -43,6 +43,7 @@ WB-1126 event types, the WB-1132 field names and snapshot obligations). The boar
 | type | id | payload |
 |---|---|---|
 | `user.message` | client_message_id, else platform message id | `delivery` (`turn`\|`nachgeschoben`\|`eingereiht`), `text`, `client_message_id`, `message_id`, `internal`, `media_count`, optional `merged_into`, `interrupt`, `synthetic` (`goal_kickoff`\|`goal_continuation`), `injected_by` (the injecting plugin's id for a plugin injection, also without `client_message_id` — WB-1182), `attachments` (WB-1174, plugin: a board message's uploads `[{id, name, type, size, kind}]`) |
+| `user.dropped` | client_message_id | WB-1801: a message the board got `accepted: true` for will never run — `client_message_id`, `reason` (`reset`: `/new` while it waited; `not_started`: its start ended before the turn, e.g. a `/stop` right then or the session limit; `start_timeout`: 120 s without a turn, the start was cancelled; `not_routed`: the chat's adapter, permission or session is gone, or the core refused it; `error`; `spool_failed`). The id and its uploads are free again: the board may send the same `client_message_id` once more |
 | `turn.start` | turn id | `message_id`, `run_generation` |
 | `text.delta` | – (parent = turn) | `text` |
 | `text.interim` | – | `text`, `already_streamed` |
@@ -105,7 +106,11 @@ listeners that do not know the type ignore it.
   `ctx.inject_message(text, session_key=…, client_message_id=…)` (WB-1127). The resulting
   `user.message` carries the id (`id` and `payload.client_message_id`) — with a core before
   WB-1127 the plugin assigns it to the next `user.message` it injected. While a turn runs the
-  gateway steers or queues it (`delivery: nachgeschoben|eingereiht`).
+  gateway steers or queues it (`delivery: nachgeschoben|eingereiht`). A message that has to wait before
+  the gateway can take it is announced once as `eingereiht`; its start sends no second `user.message`
+  (WB-1801). `/stop` leaves it waiting, `/new` drops it (`user.dropped`). Still waiting at a gateway
+  stop, it is written to disk and is a user row of the session after the next start (with its
+  `client_message_id`; attachments named by path); that row starts no turn of its own.
   With `mirror_to_telegram` (default on) the session's chat (the Telegram topic) first gets the
   text as the owner's message — header `👤 <mirror_name> · Werkbank` (unset: `Du`), the text as an
   escaped blockquote (nothing formats, links or mentions; control, bidi and zero-width characters

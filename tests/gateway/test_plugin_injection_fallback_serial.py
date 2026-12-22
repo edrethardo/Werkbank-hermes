@@ -83,7 +83,17 @@ async def _gateway(monkeypatch):
         owner = authority.logical_owner(runner.session_store.peek_session_id(key))
         return [(r["payload"]["text"], r["status"], r["outcome"])
                 for r in list_session_admissions(authority.db, session_id=owner, pending_only=False)]
-    gw.human, gw.board, gw.rows = human, board, rows
+
+    def rows_after_stop():
+        from hermes_state import SessionDB
+        from hermes_constants import get_hermes_home
+        db = SessionDB(db_path=get_hermes_home() / "state.db")
+        try:
+            return [r["payload"]["text"] for r in list_session_admissions(
+                db, session_id=runner.session_store.peek_session_id(key), pending_only=False)]
+        finally:
+            db.close()
+    gw.human, gw.board, gw.rows, gw.rows_after_stop = human, board, rows, rows_after_stop
     return gw
 
 
@@ -163,16 +173,153 @@ async def test_board_messages_and_a_human_message_at_once_run_one_by_one(monkeyp
     assert gw.done.index("B2") < gw.done.index("B3")
 
 
-@pytest.mark.asyncio
-async def test_stop_drops_a_board_message_still_waiting_for_the_lane(monkeypatch):
-    """As ``/stop`` clears the chat's pending slot: a waiting board message never starts after it."""
-    gw = await _gateway(monkeypatch)
+# ── accepted messages are never lost silently ───────────────────────────────────────────────
+
+
+@pytest.fixture
+def events():
+    """What a subscribed plugin sees; every event as a dict."""
+    from gateway import session_events
+    from hermes_cli.plugins import get_plugin_manager
+    session_events._reset_for_tests()
+    seen = []
+    manager = get_plugin_manager()
+    manager._discovered = True
+    manager._hooks.setdefault(session_events.HOOK, []).append(lambda event, **_kw: seen.append(event))
+
+    def of(type_):
+        assert session_events.wait_idle(5.0)
+        return [(e["id"], e["payload"].get("delivery") or e["payload"].get("reason"))
+                for e in seen if e["type"] == type_]
+    yield of
+    session_events._reset_for_tests()
+
+
+async def _one_running_two_waiting(gw):
     gw.turn_gates["B1"] = asyncio.Event()
     first = gw.board("B1")
     await async_wait_until(lambda: gw.started == [("B1", False)], what="the first board turn")
     waiting = [gw.board("B2"), gw.board("B3")]
-    await asyncio.sleep(0.1)
-    gw.authority.fence_route(gw.key)
+    await asyncio.sleep(0.4)  # B2 polls the lane, B3 waits behind it
+    return first, waiting
+
+
+@pytest.mark.asyncio
+async def test_stop_ends_the_turn_and_leaves_waiting_board_messages_waiting(monkeypatch, events):
+    gw = await _gateway(monkeypatch)
+    first, waiting = await _one_running_two_waiting(gw)
+    await gw.human("/stop")
+    assert await first is True
+    assert await asyncio.wait_for(asyncio.gather(*waiting), 15) == [True, True]
+    await async_wait_until(lambda: gw.done == ["B2", "B3"], timeout=15, what="the waiting messages to run")
+    assert gw.peak == 1 and not gw.authority.in_process_starts
+    assert events("user.dropped") == []
+
+
+@pytest.mark.asyncio
+async def test_new_drops_waiting_board_messages_and_says_so(monkeypatch, events):
+    from gateway.platforms.event import MessageEvent
+    gw = await _gateway(monkeypatch)
+    first, waiting = await _one_running_two_waiting(gw)
+    source = gw.adapter.build_source(chat_id="42", chat_type="dm", user_id="42")
+    await gw.runner._handle_reset_command(MessageEvent(text="/new", source=source))
     gw.turn_gates["B1"].set()
     assert await first is True and await asyncio.gather(*waiting) == [False, False]
+    await asyncio.sleep(0.4)
     assert gw.done == ["B1"] and not gw.authority.in_process_starts
+    assert events("user.dropped") == [("wb-B2", "reset"), ("wb-B3", "reset")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("noticed", [True, False])
+async def test_gateway_stop_keeps_waiting_board_messages_for_the_next_start(monkeypatch, events, noticed):
+    """*noticed*: the waiting dispatch sees the drain itself; else the teardown takes the register."""
+    from gateway.config import GatewayConfig
+    from gateway.run import GatewayRunner
+    from gateway.shutdown_flush import _get_flush_dir, recover_gateway_pending
+    gw = await _gateway(monkeypatch)
+    first, waiting = await _one_running_two_waiting(gw)
+    if noticed:
+        gw.runner._running, gw.runner._draining = False, True
+        gw.turn_gates["B1"].set()
+        await asyncio.gather(first, *waiting)
+    else:
+        await asyncio.wait_for(gw.runner.stop(), 60)
+        await asyncio.wait_for(asyncio.gather(first, *waiting, return_exceptions=True), 15)
+    assert "B2" not in gw.done and "B3" not in gw.done and gw.rows_after_stop() == []
+    assert len(list(_get_flush_dir().glob("*.json"))) == 2
+    assert events("user.dropped") == []
+
+    restarted = GatewayRunner(GatewayConfig())
+    assert recover_gateway_pending(restarted) == 2
+    assert recover_gateway_pending(restarted) == 0 and list(_get_flush_dir().glob("*.json")) == []
+    sid, db = restarted.session_store.resolve_session_id_for_key(gw.key)
+    rows = [(r["content"], (r.get("display_metadata") or {}).get("client_message_id"))
+            for r in db.get_messages(sid) if r["role"] == "user"]
+    assert rows == [("B2", "wb-B2"), ("B3", "wb-B3")]
+
+
+@pytest.mark.asyncio
+async def test_a_message_admitted_to_the_fifo_is_not_spooled_as_well(monkeypatch):
+    from gateway.shutdown_flush import _get_flush_dir
+    gw = await _gateway(monkeypatch)
+    await gw.human("Mensch")
+    await async_wait_until(lambda: gw.done == ["Mensch"], what="the human turn")
+    gw.turn_gates["Board"] = asyncio.Event()
+    assert await gw.board("Board") is True
+    assert gw.runner._spool_accepted() == 0 and list(_get_flush_dir().glob("*.json")) == []
+    gw.turn_gates["Board"].set()
+    await async_wait_until(lambda: gw.done == ["Mensch", "Board"], what="the board turn")
+
+
+@pytest.mark.asyncio
+async def test_a_start_the_adapter_gave_up_frees_the_lane_and_is_reported(monkeypatch, events):
+    gw = await _gateway(monkeypatch)
+    gw.setup_gates["Board"] = asyncio.Event()
+    board = gw.board("Board")
+    await async_wait_until(lambda: gw.in_setup == ["Board"], what="the board turn to start")
+    task = gw.adapter._session_tasks.pop(gw.key)
+    assert await asyncio.wait_for(board, 5) is False
+    assert not gw.authority.in_process_starts and not gw.runner._plugin_message_turns
+    assert events("user.dropped") == [("wb-Board", "not_started")]
+    task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_hung_start_ends_at_the_limit_and_the_chat_goes_on(monkeypatch, events, caplog):
+    from gateway import run_plugin_injection
+    monkeypatch.setattr(run_plugin_injection, "_START_LIMIT_S", 0.3, raising=False)
+    gw = await _gateway(monkeypatch)
+    gw.setup_gates["Board"] = asyncio.Event()
+    board = gw.board("Board")
+    await async_wait_until(lambda: gw.in_setup == ["Board"], what="the board turn to start")
+    await gw.human("Mensch")
+    assert await asyncio.wait_for(board, 5) is False
+    assert "still not started" in caplog.text
+    assert not gw.authority.in_process_starts and events("user.dropped") == [("wb-Board", "start_timeout")]
+    await async_wait_until(lambda: gw.done == ["Mensch"], timeout=15, what="the human turn")
+    gw.setup_gates["Board"].set()
+    await asyncio.sleep(0.2)
+    assert gw.done == ["Mensch"]  # the cancelled start never runs after its sender was told
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_message_is_announced_once(monkeypatch, events):
+    """``eingereiht`` at its first wait, on whichever lane it then runs no second ``user.message``."""
+    gw = await _gateway(monkeypatch)
+    first, waiting = await _one_running_two_waiting(gw)
+    assert sorted(events("user.message")) == [("wb-B1", "turn"), ("wb-B2", "eingereiht"), ("wb-B3", "eingereiht")]
+    await gw.human("Mensch")  # B2 and B3 now take the durable FIFO
+    gw.turn_gates["B1"].set()
+    await asyncio.gather(first, *waiting)
+    await async_wait_until(lambda: len(gw.done) == 4, timeout=20, what="all four turns")
+    ids = [id_ for id_, _delivery in events("user.message")]
+    assert sorted(ids) == ["Mensch", "wb-B1", "wb-B2", "wb-B3"]
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_starts_at_once_is_only_announced_as_a_turn(monkeypatch, events):
+    gw = await _gateway(monkeypatch)
+    assert await gw.board("sofort") is True
+    await async_wait_until(lambda: gw.done == ["sofort"], what="the board turn")
+    assert events("user.message") == [("wb-sofort", "turn")]

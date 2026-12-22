@@ -176,6 +176,9 @@ def register(ctx: Any) -> None:
     from . import config
     home = plugin_home(ctx)
     settings = config.read(home)
+    if getattr(settings, "misplaced", False):
+        logger.warning("werkbank: off: `enabled: true` stands under plugins.entries.platforms/werkbank, which only "
+                       "holds allow_gateway_injection; set plugins.entries.werkbank.enabled: true")
     if not settings.enabled:
         logger.debug("werkbank: off (plugins.entries.werkbank.enabled is not true)")
         return

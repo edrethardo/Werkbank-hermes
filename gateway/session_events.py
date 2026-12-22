@@ -41,7 +41,8 @@ Callback contract (kwargs; narrow signatures receive only what they declare)::
              "parent_id", "ts", "payload": {...}}
 
 Event types: ``user.message`` (delivery turn|nachgeschoben|eingereiht, client_message_id,
-``injected_by`` = the injecting plugin's id for a plugin injection),
+``injected_by`` = the injecting plugin's id for a plugin injection), ``user.dropped`` (an accepted
+plugin message that will never run: ``client_message_id``, ``reason`` — fork: werkbank-chat),
 ``turn.start``, ``text.delta``, ``text.interim``, ``tool.start``, ``tool.progress``, ``tool.end``
 (output capped to 4 KB, ``truncated``), ``subagent.start|progress|end``, ``status``,
 ``approval.request|resolved|expired|cancelled``, ``approval.retried`` (an expired request re-run from
@@ -309,6 +310,7 @@ def _reset_for_tests() -> None:
         subs = list(_subscribers.values())
         _subscribers.clear()
         _sessions.clear()
+        _waiting_ids.clear()  # fork: werkbank-chat (WB-1801)
     for sub in subs:
         sub.stop()
         if sub.thread is not None:
@@ -462,6 +464,54 @@ def _message_ref(event: Any) -> Optional[str]:
     return None if ref is None else str(ref)
 
 
+_TAKEN_KEY = "hermes_plugin_taken"  # fork: werkbank-chat (WB-1801)
+# (session key, client_message_id) of plugin messages announced ``eingereiht`` before the gateway took them
+_waiting_ids: Dict[tuple, None] = {}  # fork: werkbank-chat (WB-1801)
+_WAITING_IDS_CAP = 2048  # fork: werkbank-chat
+
+
+def _mark_taken(*events: Any) -> None:  # fork: werkbank-chat (WB-1801)
+    """The gateway took a plugin-injected message (a turn, a steer or a queue holds it). In the metadata,
+    which a rewritten copy of the event shares; set with or without a listener."""
+    for event in events:
+        meta = getattr(event, "metadata", None)
+        if isinstance(meta, dict) and meta.get("hermes_plugin_injection") is True:
+            meta[_TAKEN_KEY] = True
+
+
+def taken_by_gateway(event: Any) -> bool:  # fork: werkbank-chat (WB-1801)
+    return bool((getattr(event, "metadata", None) or {}).get(_TAKEN_KEY))
+
+
+def announce_waiting(session_key: str, event: Any, *, session_id: Optional[str] = None) -> None:  # fork: werkbank-chat
+    """``eingereiht`` for a plugin message that waits before the gateway takes it; the later
+    ``user.message`` of the same sender's id (its turn, possibly on another event object) stays silent."""
+    if not enabled():
+        return
+    user_message(session_key, event, "eingereiht", session_id=session_id)
+    with _lock:
+        _waiting_ids[(session_key, event.metadata["client_message_id"])] = None
+        while len(_waiting_ids) > _WAITING_IDS_CAP:
+            del _waiting_ids[next(iter(_waiting_ids))]
+
+
+def _was_waiting(session_key: Optional[str], client_message_id: Any) -> bool:  # fork: werkbank-chat
+    """Whether the id was announced while waiting; forgets it."""
+    if not client_message_id:
+        return False
+    with _lock:
+        key = (session_key, client_message_id)
+        return _waiting_ids.pop(key, _TAKEN_KEY) is None
+
+
+def user_dropped(session_key: str, client_message_id: Optional[str], plugin_id: str, reason: str, *,
+                 session_id: Optional[str] = None) -> None:  # fork: werkbank-chat (WB-1801)
+    """``user.dropped``: an accepted plugin message that will never run; its id may be sent again."""
+    _was_waiting(session_key, client_message_id)
+    emit(session_key, session_id, None, "user.dropped", client_message_id, None,
+         {"client_message_id": client_message_id, "reason": reason}, origin=plugin_id)
+
+
 def user_message(session_key: Optional[str], event: Any, delivery: str, *, session_id: Optional[str] = None,
                  source_event: Any = None, merged_into: Any = None, interrupt: bool = False) -> None:
     """``user.message`` for an admitted (``turn``), steered (``nachgeschoben``) or queued (``eingereiht``) message.
@@ -471,6 +521,7 @@ def user_message(session_key: Optional[str], event: Any, delivery: str, *, sessi
     origin when *event* is a re-built copy; *merged_into* is the pending head *event* was folded
     into; *interrupt* marks a message delivered by interrupting the running turn.
     """
+    _mark_taken(event, source_event)  # fork: werkbank-chat (WB-1801)
     if not session_key or not enabled():
         return
     try:
@@ -488,6 +539,8 @@ def user_message(session_key: Optional[str], event: Any, delivery: str, *, sessi
         if delivery == "nachgeschoben" and str(text).lstrip().startswith("/steer"):
             text = event.get_command_args()
         client_message_id = meta.get("client_message_id")
+        if meta.get("hermes_plugin_injection") is True and _was_waiting(session_key, client_message_id):
+            return  # fork: werkbank-chat (WB-1801) — announced when it began to wait
         message_id = getattr(sender, "message_id", None)
         if message_id is None:
             message_id = getattr(event, "message_id", None)
@@ -536,6 +589,7 @@ def queued_into_slot(session_key: Optional[str], event: Any, head: Any, slot: An
     """``eingereiht`` after *event* was written into an adapter's pending slot that held *head* before.
 
     ``merged_into`` is set when the slot still holds *head* (the event was folded into it)."""
+    _mark_taken(event)  # fork: werkbank-chat (WB-1801)
     if not session_key or not enabled():
         return
     try:

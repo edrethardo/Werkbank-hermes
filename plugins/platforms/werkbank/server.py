@@ -159,6 +159,8 @@ class WerkbankServer:
         self.outbox = outbox                # WB-1321: outbox.Outbox, None = Hermes' files off
         if outbox is not None and getattr(buffers, "outbox", None) is None:
             buffers.outbox = outbox
+        if uploads is not None and getattr(buffers, "uploads", None) is None:
+            buffers.uploads = uploads       # WB-1801: ``user.dropped`` unbinds the message's uploads
         self.snapshots = snapshots          # WB-1319: the context editor's snapshot folder, None = off
         self.ansichten = ansichten          # WB-1471: ansichten.Ablage — chat views, attached sessions
         self.open_streams = 0
