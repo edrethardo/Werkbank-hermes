@@ -85,7 +85,7 @@ def _snapshot_root(home: Path) -> Path:
 
 def _launch(ctx: Any, home: Path, settings, *, host: Any = None, port: Optional[int] = None) -> Optional[Instance]:
     """Key file, buffers, server. ``None`` (logged, no text) when the key or the port is not usable."""
-    from . import ansichten, buffer, keyfile, medien, outbox, server, uploads
+    from . import ansichten, buffer, dropped, keyfile, medien, outbox, server, uploads
     from .host import GatewayHost
 
     try:
@@ -105,6 +105,7 @@ def _launch(ctx: Any, home: Path, settings, *, host: Any = None, port: Optional[
                                     mirror_name=getattr(settings, "mirror_name", ""),
                                     uploads=uploads.Uploads(home, werkstatt=werkstatt),  # WB-1174, WB-1574
                                     outbox=outbox.Outbox(home, werkstatt=werkstatt),  # WB-1321
+                                    dropped=dropped.Dropped(home),            # WB-1825
                                     snapshots=_snapshot_root(home),           # WB-1319
                                     ansichten=ablage).start()                 # WB-1471
     except OSError as exc:

@@ -26,7 +26,7 @@ from gateway import session_events
 from gateway.platforms.event import MessageEvent
 from test_werkbank_gateway import (Ctx127, FakeOwner, _injected_event, _source, _subscribe, PLUGIN_ID,
                                    _clean_bus)  # noqa: F401  (autouse fixture)
-from werkbank_testkit import KEY_SESSION, SID
+from werkbank_testkit import KEY_SESSION, SID, call, session_path
 
 REPO = Path(os.environ.get("WERKBANK_REPO", "/data/projects/agent_ticket"))
 BRUECKE = REPO / "src" / "werkbank" / "plugins" / "chat" / "bruecke.py"
@@ -255,6 +255,29 @@ def test_chat_view_reads_a_real_plugin_snapshot_and_dedupes_by_the_same_id(live,
     assert out["approvals"] == [{"id": "req-1", "command": "rm -rf build", "allowAlways": True}]
     assert out["clarify"] == [{"id": "clar-1", "question": "Welche Variante?", "choices": ["A", "B"]}]
     assert out["session"]["tools"] == 0 and out["session"]["errors"] == 0
+
+
+def test_a_dropped_message_goes_through_the_real_bus_and_outlives_the_plugin(live):
+    """WB-1825: ``user_dropped`` of the core → the started plugin keeps it; a new plugin process has it too."""
+    import plugins.platforms.werkbank as plugin
+    from plugins.platforms.werkbank import config
+
+    def req(port, method, *path, body=None):
+        return call(port, method, session_path(*path), (live.home / "plugin-data/werkbank/key").read_text().strip(), body)
+    key = (live.home / "plugin-data/werkbank/key").read_text().strip()
+    call(live.port, "GET", f"/v1/resolve?session_id={SID}", key)
+    assert req(live.port, "POST", "messages", body={"text": "Bleib", "client_message_id": "wb-9"})[0] == 200
+    session_events.user_dropped(KEY_SESSION, "wb-9", PLUGIN_ID, "not_routed", session_id=SID)
+    assert session_events.wait_idle(5)
+    assert [e["text"] for e in req(live.port, "GET", "snapshot")[1]["dropped"]] == ["Bleib"]
+    live.srv.stop()
+    again = plugin.start(live.ctx, live.home, config.read(live.home))
+    try:
+        call(again.port, "GET", f"/v1/resolve?session_id={SID}", key)
+        (entry,) = req(again.port, "GET", "snapshot")[1]["dropped"]
+        assert (entry["client_message_id"], entry["reason"]) == ("wb-9", "not_routed")
+    finally:
+        again.stop()
 
 
 def test_chat_view_resync_after_turn_done_shows_the_answer_once(live, tmp_path):

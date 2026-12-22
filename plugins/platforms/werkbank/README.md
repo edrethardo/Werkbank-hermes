@@ -42,6 +42,10 @@ Keep `port` a plain number (the board reads it without a YAML library). A change
 * `<profile home>/plugin-data/werkbank/key` — the shared key (dir 0700, file 0600). The board reads
   it from there (same user).
 
+* `<profile home>/plugin-data/werkbank/dropped/<sha256 of the session key>.json` (dir 0700, file 0600,
+  WB-1825) — board messages the gateway accepted and never ran, with their masked text, until the owner
+  sends them again or discards them (at most 14 days); afterwards only their ids. Limits: `PROTOCOL.md`.
+
 Which SessionDB row is which board message needs no plugin file: the gateway stores the
 `client_message_id` on the turn's own user row (`display_metadata`, core change marked
 `# fork: werkbank-chat` in `gateway/run_plugin_injection.py` / `gateway/run_turn.py`).
@@ -52,8 +56,9 @@ Which SessionDB row is which board message needs no plugin file: the gateway sto
 * Only sessions the board resolved (`/v1/resolve`) are buffered; only messaging sessions of this
   plugin's profile resolve. Sending and stopping go through `PluginContext.inject_message` /
   `interrupt_session`, which refuse other profiles' sessions (WB-1127).
-* Chat, prompt and tool texts stay in memory (ring buffer, 5000 events per session); nothing of
-  them is logged, the HTTP handler writes no access log.
+* Chat, prompt and tool texts stay in memory (ring buffer, 5000 events per session), except the dropped
+  board messages above and the context editor's snapshots; nothing of them is logged, the HTTP handler
+  writes no access log.
 * Before auth: at most 64 connections (when full the oldest unauthenticated one is closed, not the
   new one; authenticated ones have an own quota of 48), 10 s for request line + headers, `Host` must be loopback (`421`).
 * The mirror (WB-1148, `mirror.py`) reads as the owner's message: `👤 <Name> · Werkbank`, then the
@@ -82,6 +87,6 @@ Which SessionDB row is which board message needs no plugin file: the gateway sto
 
 `__init__.py` (gateway-only start), `config.py`, `keyfile.py`, `buffer.py` (ring buffer, epochs),
 `resolve.py` (`session_id → session_key`), `host.py` (gateway access, feature detection for
-WB-1127), `snapshot.py`, `server.py`. Tests: `tests/plugins/platforms/werkbank/`
+WB-1127), `snapshot.py`, `dropped.py` (dropped messages), `server.py`. Tests: `tests/plugins/platforms/werkbank/`
 (`scripts/run_tests.sh tests/plugins/platforms/werkbank/`); the interop tests use the board's
 `bruecke.py` and `hermes_view.js` from `WERKBANK_REPO` (default `/data/projects/agent_ticket`).
