@@ -844,7 +844,11 @@ def _handler(app: WerkbankServer):
         def _discard_dropped(self, key: str, cmid: str):
             if not ID_RE.fullmatch(cmid):
                 return self._refuse(400, "bad client_message_id", "Ungültige Nachrichten-ID.")
-            files = app.dropped.discard(key, cmid) if app.dropped is not None else None
+            try:
+                files = app.dropped.discard(key, cmid) if app.dropped is not None else None
+            except dropped_mod.NotWritten:
+                return self._refuse(500, "not written", "Hermes konnte das Verwerfen nicht speichern. Die Nachricht "
+                                                        "bleibt stehen, versuch es später noch einmal.")
             if files is None:
                 return self._refuse(404, "unknown message", "Diese Nachricht wartet hier nicht (mehr) auf dich.")
             for upload_id in files if app.uploads is not None else ():
@@ -981,7 +985,8 @@ def _handler(app: WerkbankServer):
                 return self._refuse(409, "duplicate", "Diese Nachricht wurde schon angenommen.",
                                     accepted=False)
             # WB-1825: a message the gateway dropped, sent again: exactly one device gets it through
-            if app.dropped is not None and app.dropped.take(key, cmid) == dropped_mod.GONE:
+            state, token = app.dropped.take(key, cmid) if app.dropped is not None else (dropped_mod.NONE, 0)
+            if state == dropped_mod.GONE:
                 app.buffers.release_id(key, cmid)
                 return self._refuse(409, "duplicate", "Diese Nachricht wurde schon erneut gesendet oder verworfen.",
                                     accepted=False)
@@ -990,7 +995,7 @@ def _handler(app: WerkbankServer):
                 status, payload = self._deliver(key, text, cmid, ids, command)
             finally:
                 if app.dropped is not None:
-                    app.dropped.settle(key, cmid, status == 200)
+                    app.dropped.settle(key, cmid, token, status == 200)
             self._json(status, payload)
 
         def _deliver(self, key: str, text: str, cmid: str, ids: Optional[List[str]],

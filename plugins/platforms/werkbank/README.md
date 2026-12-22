@@ -45,6 +45,7 @@ Keep `port` a plain number (the board reads it without a YAML library). A change
 * `<profile home>/plugin-data/werkbank/dropped/<sha256 of the session key>.json` (dir 0700, file 0600,
   WB-1825) — board messages the gateway accepted and never ran, with their masked text, until the owner
   sends them again or discards them (at most 14 days); afterwards only their ids. Limits: `PROTOCOL.md`.
+  A file that cannot be read is ignored at the start and removed 14 days after its last change.
 
 Which SessionDB row is which board message needs no plugin file: the gateway stores the
 `client_message_id` on the turn's own user row (`display_metadata`, core change marked

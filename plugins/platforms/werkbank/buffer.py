@@ -330,8 +330,6 @@ class Buffers:
         buf.accepted_ids.pop(client_message_id, None)
         buf.recent_users = deque((u for u in buf.recent_users
                                   if u.get("client_message_id") != client_message_id), maxlen=_RECENT_USERS)
-        if self.uploads is not None:
-            self.uploads.release(buf.session_key, client_message_id)
 
     def set_context(self, session_key: str, numbers: Dict[str, Any], *, source: str = "") -> None:
         """WB-1319: context numbers the plugin learned outside a turn end — a compression it ran.
@@ -383,6 +381,8 @@ class Buffers:
                 # WB-1825: kept also when the chat left the ring buffers or the gateway is stopping, and
                 # before the id is free (below): a resend finds the entry
                 self.dropped.drop(key, cmid, payload.get("reason"))
+            if self.uploads is not None and own and type_ == "user.dropped" and isinstance(cmid, str) and cmid:
+                self.uploads.release(key, cmid)          # WB-1801: also for a chat without a ring buffer
             buf = self._sessions.get(key)
             if buf is None or self.closed:
                 return                       # not asked for by the board: not buffered
