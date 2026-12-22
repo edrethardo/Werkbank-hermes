@@ -116,7 +116,7 @@ async def test_board_command_takes_the_in_process_command_path_under_the_authori
     adapter = SimpleNamespace(handle_message=AsyncMock())
     entry = _entry()
     runner = _runner(entry, adapter)
-    authority = SimpleNamespace(admit_automation=AsyncMock())
+    authority = SimpleNamespace(admit_automation=AsyncMock(), route_epoch=lambda _route: 0)
     monkeypatch.setattr(authorities, "active_authority", lambda _runner: authority)
 
     assert await runner._dispatch_plugin_message_injection(

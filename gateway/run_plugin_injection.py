@@ -26,6 +26,9 @@ logger = logging.getLogger("gateway.run")
 
 # First element of the identity a plugin's FIFO admission carries (``_admit_plugin_injection``).
 _PLUGIN_PRODUCER = "plugin"
+# fork: werkbank-chat (WB-1801) — ``_run_in_process_plugin_turn``: re-check of a busy lane (the drain's own
+# classic-slot retry interval), and of a started turn's claim of the running slot.
+_LANE_RETRY_S, _SLOT_POLL_S = 0.25, 0.02
 
 
 def _plugin_admission(row) -> bool:
@@ -392,12 +395,30 @@ class GatewayPluginInjectionMixin:
                        "plugin's profile home %s", plugin_id, session_key, plugin_home)
         return None
 
-    async def _dispatch_plugin_message_injection(
+    async def _dispatch_plugin_message_injection(  # fork: werkbank-chat (WB-1801)
+        self, *, session_key: str, plugin_home: Optional[Path] = None, as_command: bool = False, **message: Any,
+    ) -> bool:
+        """``_dispatch_plugin_message`` in the order the messages of one route were scheduled, also while
+        one waits for the in-process lane. A command never waits: it may be the /stop of that turn."""
+        if as_command:
+            return await self._dispatch_plugin_message(
+                session_key=session_key, plugin_home=plugin_home, as_command=True, **message)
+        from gateway.session_authorities import active_authority, authority_for_home
+        from gateway.session_authority import keyed_turn
+        authority = active_authority(self) if plugin_home is None else authority_for_home(self, plugin_home)
+        # A /stop or /new from here on also drops a message still waiting behind an earlier one.
+        arrived = None if authority is None else (authority, authority.route_epoch(session_key))
+        async with keyed_turn(self.__dict__.setdefault("_plugin_message_turns", {}), session_key):
+            return await self._dispatch_plugin_message(
+                session_key=session_key, plugin_home=plugin_home, arrived=arrived, **message)
+
+    async def _dispatch_plugin_message(
         self, *, session_key: str, content: str, plugin_id: str, plugin_home: Optional[Path] = None,
         client_message_id: Optional[str] = None,  # fork: werkbank-chat
         reply_to_message_id: Optional[str] = None,  # fork: werkbank-chat
         media_urls: Optional[list] = None, media_types: Optional[list] = None,  # fork: werkbank-chat
         as_command: bool = False,  # fork: werkbank-chat (WB-1256)
+        arrived: Optional[tuple] = None,  # fork: werkbank-chat (WB-1801) — (authority, its stop epoch)
     ) -> bool:
         """Route a plugin-triggered turn through the session's live adapter. ``reply_to_message_id``
         becomes the turn's reply anchor (``reply_anchor_override``); ``message_id`` stays unset.
@@ -457,19 +478,77 @@ class GatewayPluginInjectionMixin:
                 # (``_hm_authority_admission``). Its reply and pickers go to the session's event stream.
                 await adapter.handle_message(event)
             else:
-                admitted = await self._admit_plugin_injection(
-                    adapter, source, session_key=session_key, session_id=entry.session_id,
-                    content=content, plugin_id=plugin_id,
-                    client_message_id=client_message_id, reply_to_message_id=reply_to_message_id,  # fork: werkbank-chat
-                    media_urls=media_urls, media_types=media_types,  # fork: werkbank-chat
-                    fallback_without_envelope=True)  # fork: werkbank-chat (WB-1801)
-                if admitted is not None:
+                from gateway.session_authorities import active_authority  # fork: werkbank-chat (WB-1801)
+                authority = active_authority(self)
+
+                async def admit():
+                    return await self._admit_plugin_injection(
+                        adapter, source, session_key=session_key, session_id=entry.session_id,
+                        content=content, plugin_id=plugin_id,
+                        client_message_id=client_message_id, reply_to_message_id=reply_to_message_id,  # fork: werkbank-chat
+                        media_urls=media_urls, media_types=media_types,  # fork: werkbank-chat
+                        fallback_without_envelope=True)  # fork: werkbank-chat (WB-1801)
+                event = _with_media(event, media_urls, media_types)  # fork: werkbank-chat
+                if authority is None:
+                    await adapter.handle_message(event)
+                else:  # fork: werkbank-chat (WB-1801)
+                    if arrived is None or arrived[0] is not authority:
+                        arrived = authority, authority.route_epoch(session_key)
+                    admitted = await admit()
+                    if admitted is None:
+                        admitted = await self._run_in_process_plugin_turn(
+                            authority, adapter, event, admit, stop_epoch=arrived[1])
                     return admitted
-                await adapter.handle_message(_with_media(event, media_urls, media_types))  # fork: werkbank-chat
         logger.info(
             "Plugin message injection dispatched: plugin=%s session=%s session_id=%s",
             plugin_id, session_key, entry.session_id,
         )
+        return True
+
+    async def _run_in_process_plugin_turn(  # fork: werkbank-chat (WB-1801)
+        self, authority, adapter, event: MessageEvent, admit, *, stop_epoch: int,
+    ) -> bool:
+        """The first plugin message of a chat with no committed human message: the FIFO has no connector
+        provenance to borrow, so the turn runs in process, but never beside a FIFO turn of its route. It
+        starts only while the lane is free, and until it holds the running slot no admission is claimed
+        there (``SessionAuthority.in_process_starts``; from then on ``_classic_turn_holds`` parks the
+        FIFO). While it waits, a human message may be admitted: then *admit* takes this one into the FIFO
+        behind it. A /stop or /new meanwhile (*stop_epoch*) drops it, as it clears the pending slot."""
+        from gateway.session_automation import wake_route_envelope
+        from gateway.session_ingress_burst import holds_busy_burst
+        session_key = event.metadata["gateway_session_key"]
+        plugin_id = event.metadata["hermes_plugin_id"]
+        while True:
+            if not self._plugin_injection_accepting() or authority.route_epoch(session_key) != stop_epoch:
+                logger.warning("Plugin message injection dropped: plugin=%s session=%s was stopped, reset or is "
+                               "draining before the message could start", plugin_id, session_key)
+                return False
+            entry = await self.async_session_store.lookup_by_session_key(session_key)
+            if entry is None:
+                return False
+            if await asyncio.to_thread(wake_route_envelope, authority, entry) is not None:
+                admitted = await admit()
+                if admitted is not None:
+                    return admitted
+            # No await from these checks to the adapter's session guard and the start mark.
+            if session_key in adapter._active_sessions:
+                adapter._heal_stale_session_lock(session_key)
+            if (session_key not in adapter._active_sessions and not holds_busy_burst(adapter, session_key)
+                    and authority.route_epoch(session_key) == stop_epoch
+                    and authority.in_process_lane_free(session_key)):
+                break
+            await asyncio.sleep(_LANE_RETRY_S)
+        event.metadata["gateway_session_id"] = entry.session_id
+        authority.in_process_starts.add(session_key)
+        try:
+            await adapter.handle_message(event)
+            task = adapter._session_tasks.get(session_key)
+            while task is not None and not task.done() and not self._is_session_running(session_key):
+                await asyncio.wait({task}, timeout=_SLOT_POLL_S)
+        finally:
+            authority.in_process_starts.discard(session_key)
+        logger.info("Plugin message injection dispatched in process: plugin=%s session=%s session_id=%s",
+                    plugin_id, session_key, entry.session_id)
         return True
 
     async def _dispatch_plugin_local_injection(self, source: SessionSource, entry, *, content: str,
@@ -698,8 +777,8 @@ class GatewayPluginInjectionMixin:
         attachments are captured into the durable inputs store first (``capture_native_media``, the
         native media path: size cap, regular files only, held until settled). ``fallback_without_envelope``:
         a route that holds no committed human message yet (``not_found``: a chat untouched since the
-        authority took over) answers ``None`` — the caller's in-process lane, the path every plugin turn
-        took before — instead of refusing the owner's message."""
+        authority took over) answers ``None`` instead of refusing the owner's message; the caller runs it
+        on the in-process lane, serialized with the FIFO (``_run_in_process_plugin_turn``)."""
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         if authority is None:
@@ -733,7 +812,7 @@ class GatewayPluginInjectionMixin:
                 reason = getattr(exc, "reason", type(exc).__name__)
                 if fallback_without_envelope and reason == "not_found":  # fork: werkbank-chat (WB-1801)
                     logger.info("Plugin message injection: plugin=%s session=%s has no committed human message "
-                                "under the session authority yet; running it on the in-process lane",
+                                "under the session authority yet; it takes the in-process lane once that is free",
                                 plugin_id, session_key)
                     return None
                 logger.warning("Plugin message injection refused by the session authority: plugin=%s session=%s (%s)",

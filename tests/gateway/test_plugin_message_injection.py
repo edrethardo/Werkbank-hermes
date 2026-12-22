@@ -905,7 +905,7 @@ async def test_under_a_session_authority_injection_enters_the_durable_fifo(monke
     adapter = SimpleNamespace(handle_message=AsyncMock())
     entry = _entry()
     runner = _runner(entry, adapter)
-    authority = SimpleNamespace(admit_automation=AsyncMock())
+    authority = SimpleNamespace(admit_automation=AsyncMock(), route_epoch=lambda _route: 0)
     monkeypatch.setattr(authorities, "active_authority", lambda _runner: authority)
 
     assert await runner._dispatch_plugin_message_injection(
@@ -918,14 +918,8 @@ async def test_under_a_session_authority_injection_enters_the_durable_fifo(monke
                               "hermes_plugin_id": "notify-plugin", "hermes_plugin_injection": True}
     assert event.text == "check the deployment" and "notify-plugin" in identity
 
-    authority.admit_automation.side_effect = RuntimeStoreError("not_found")
-    # fork (WB-1801): a route with no committed human message yet (a chat untouched since the authority
-    # took over) keeps the in-process lane the turn took before, instead of refusing the owner's message.
-    assert await runner._dispatch_plugin_message_injection(
-        session_key=entry.session_key, content="again", plugin_id="notify-plugin") is True
-    adapter.handle_message.assert_awaited_once()
-    assert adapter.handle_message.await_args.args[0].metadata["hermes_plugin_injection"] is True
-    adapter.handle_message.reset_mock()
+    # fork (WB-1801): ``not_found`` (no committed human message yet) runs on the in-process lane, serialized
+    # with the FIFO: tests/gateway/test_plugin_injection_fallback_serial.py.
     authority.admit_automation.side_effect = RuntimeStoreError("admission_conflict")
     assert await runner._dispatch_plugin_message_injection(
         session_key=entry.session_key, content="again", plugin_id="notify-plugin") is False

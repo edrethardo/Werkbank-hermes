@@ -202,6 +202,9 @@ class SessionAuthority:
         # route -> the compression-exhaustion auto-reset its LOCAL turn deferred: the store refuses a
         # reset while that turn's admission is started, so the drain runs it once the turn settles.
         self.deferred_resets = {}
+        # fork: werkbank-chat (WB-1801) — routes whose in-process plugin turn was started but does not
+        # hold the running slot yet (``run_plugin_injection._run_in_process_plugin_turn``): no claim there.
+        self.in_process_starts = set()
 
     def authorize(self, actor, ref, capability):
         """Every handler calls this first, so a later ``self.sessions[ref.session_id]`` is
@@ -991,6 +994,15 @@ class SessionAuthority:
                 runner._hm_evict_reaped_agent(route)
         return running(route)
 
+    def in_process_lane_free(self, route):  # fork: werkbank-chat (WB-1801)
+        """No turn runs or is being claimed on *route*, so an in-process turn may start there. Sync: the
+        caller enters *route* in ``in_process_starts`` with no await after this answer. ``_claim_next``
+        reads that set under ``claim_gate`` and holds the gate until the claim's execution stamp, so
+        either this sees the claim or the claim sees the start."""
+        return (route not in self.in_process_starts and not self._classic_turn_holds(route)
+                and not any(live.route == route and (sid in self.executing or live.claim_gate.locked())
+                            for sid, live in self.sessions.items()))
+
     def _runs_own_agent(self, ref):
         """The route's running slot holds a real agent (not the claim's pending sentinel), so the
         Stop above reached the turn's own agent, not a cached one it may still replace."""
@@ -1163,7 +1175,8 @@ class SessionAuthority:
                 from gateway.session_completion_notes import noted_completion, reopen_for_turn
                 if not noted_completion(first):
                     await reopen_for_turn(self, ref)
-            if first is not None and self._classic_turn_holds(live.route):
+            if first is not None and (live.route in self.in_process_starts  # fork: werkbank-chat (WB-1801)
+                                      or self._classic_turn_holds(live.route)):
                 # A classic turn (fallback wake, CLI handoff, legacy resume) holds the route's slot:
                 # a claim now would hand this row to its busy path and settle it unrun. The head
                 # waits queued, as main's pending slot did; /stop and /new still cancel it.
