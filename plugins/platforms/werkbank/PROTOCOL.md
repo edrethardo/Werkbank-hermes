@@ -217,7 +217,8 @@ listeners that do not know the type ignore it.
     shows it again with `reason: error` (it may have arrived: look first).
   - **discarded**: `DELETE /v1/s/{key}/dropped/{client_message_id}` (no body, else `400`) →
     `{discarded: id}`; its unsent uploads go too. Unknown, another session's, already sent again or
-    discarded: `404`. A later send with that id: `409`.
+    discarded: `404`. A later send with that id: `409`. The disk refused it: `500 not written`, the
+    message stays in `dropped`.
   A message that did reach the session after all (a `user.message` or a history row with its id) leaves
   `dropped` by itself. No event tells other clients that an entry left; their next snapshot does.
   Slash commands are never kept.

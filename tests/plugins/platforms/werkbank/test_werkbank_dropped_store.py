@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -228,6 +229,107 @@ def test_discard_is_final_and_guarded(board):
     assert len(board.host.injected) == 1
 
 
+def _in_background(fn):
+    out = []
+    thread = threading.Thread(target=lambda: out.append(fn()), daemon=True)
+    thread.start()
+    return thread, out
+
+
+def test_a_refused_sender_that_finishes_late_leaves_the_second_one_alone(board):
+    """The refused send has freed the id but still hangs in ``take_back``; another device sends meanwhile."""
+    board.send("wb-1")
+    board.drop("wb-1", "reset")
+    hangs, go_on, second_in, second_go = (threading.Event() for _ in range(4))
+
+    def take_back():
+        hangs.set()
+        assert go_on.wait(10)
+    board.host.mirror = lambda key, text, name="": SimpleNamespace(message_id=None, take_back=take_back)
+    board.host.inject_answer = False
+    first, first_answer = _in_background(lambda: board.send("wb-1"))
+    assert hangs.wait(10)
+
+    def second_inject(key, text, cmid, **kw):
+        second_in.set()
+        assert second_go.wait(10)
+        return True, True
+    board.host.inject = second_inject
+    second, second_answer = _in_background(lambda: board.send("wb-1"))
+    assert second_in.wait(10)
+    go_on.set()
+    first.join(10)
+    assert first_answer == [503] and board.held() == [], "it is on its way with the second device"
+    second_go.set()
+    second.join(10)
+    assert second_answer == [200] and board.held() == [] and board.send("wb-1") == 409
+    board.restart(FakeHost())
+    assert board.held() == [] and board.send("wb-1") == 409
+
+
+def test_an_accepted_sender_that_finishes_late_does_not_take_a_newer_drop_along(board):
+    """Accepted and dropped at once, sent again by another device before the first one was answered."""
+    board.send("wb-1")
+    board.drop("wb-1", "reset")
+    second_in, second_go, threads = threading.Event(), threading.Event(), []
+
+    def second_inject(key, text, cmid, **kw):
+        second_in.set()
+        assert second_go.wait(10)
+        return False, True
+
+    def first_inject(key, text, cmid, **kw):
+        board.drop(cmid, "not_routed")
+        board.host.inject = second_inject
+        threads.append(_in_background(lambda: board.send("wb-1")))
+        assert second_in.wait(10)
+        return True, True
+    board.host.inject = first_inject
+    assert board.send("wb-1") == 200
+    second_go.set()
+    ((second, answer),) = threads
+    second.join(10)
+    assert answer == [503] and [(e["text"], e["reason"]) for e in board.held()] == [("hallo", "not_routed")]
+
+
+def test_a_dropped_message_frees_its_files_without_a_buffer(board):
+    up = board.call("POST", session_path("uploads"),
+                    {"name": "bild.png", "data": base64.b64encode(PNG).decode("ascii")})[1]["upload_id"]
+    assert board.send("wb-1", attachments=[up]) == 200
+    board.srv.buffers.max_sessions = 1
+    board.srv.buffers.watch(KEY_OTHER, SID_OTHER, "telegram")
+    assert board.srv.buffers.get(KEY_SESSION) is None
+    board.drop("wb-1", origin="platforms/other")
+    assert board.srv.uploads.attachments(KEY_SESSION, "wb-1"), "not this plugin's message"
+    board.drop("wb-1")
+    assert board.srv.uploads.attachments(KEY_SESSION, "wb-1") == []
+    board.resolve()
+    assert board.send("wb-1", attachments=[up]) == 200 and len(board.host.injected) == 2
+
+
+def test_a_discard_the_disk_refuses_is_no_success(board, monkeypatch):
+    from plugins.platforms.werkbank import dropped
+
+    up = board.call("POST", session_path("uploads"),
+                    {"name": "bild.png", "data": base64.b64encode(PNG).decode("ascii")})[1]["upload_id"]
+    board.send("wb-1", "Fort", attachments=[up])
+    board.drop("wb-1")
+    board.send("wb-2", "Danach")
+    board.drop("wb-2")
+
+    def full(*_a):
+        raise OSError(28, "No space left on device")
+    with monkeypatch.context() as m:
+        m.setattr(dropped.Dropped, "_write", full)
+        status, answer = board.discard("wb-1")
+    assert status == 500 and answer["error"] == "not written" and answer["grund"]
+    assert board.ids() == ["wb-1", "wb-2"], "still there, in its place"
+    assert board.held()[0]["attachments"][0]["available"] is True
+    board.restart()
+    assert board.ids() == ["wb-1", "wb-2"]
+    assert board.discard("wb-1")[0] == 200 and board.ids() == ["wb-2"]
+
+
 def test_only_this_plugins_drops_also_without_a_buffer(board):
     board.send("wb-1")
     board.drop("wb-1", origin="platforms/other")
@@ -313,3 +415,90 @@ def test_a_broken_file_or_a_symlink_is_no_store(tmp_path):
     for bad in ("{", "[]", json.dumps({**data, "items": [1, {"id": 5}, {"id": "bad id"}]})):
         path.write_text(bad, encoding="utf-8")
         assert dropped.Dropped(tmp_path).public(KEY_SESSION) == []
+
+
+def _stored(tmp_path):
+    """(path, content) of a valid store file with one message."""
+    from plugins.platforms.werkbank import dropped
+
+    store = dropped.Dropped(tmp_path)
+    store.remember(KEY_SESSION, "wb-1", "x", [])
+    store.drop(KEY_SESSION, "wb-1", "reset")
+    store.save(KEY_SESSION)
+    (path,) = (tmp_path / "plugin-data" / "werkbank" / "dropped").glob("*.json")
+    return path, json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("bad", [
+    {"session_key": 5}, {"session_key": None}, {"session_key": ["x"]}, {"touched": 10 ** 400}, {"gone": 7},
+    {"gone": [["wb-9", 10 ** 400]]}, {"items": 3}, {"items": [{"id": "wb-1", "files": 5}]}, "[" * 200_000,
+], ids=lambda bad: str(bad)[:40])
+def test_a_broken_file_never_stops_the_start(tmp_path, bad):
+    from plugins.platforms.werkbank import dropped
+
+    path, data = _stored(tmp_path)
+    good = "agent:main:telegram:dm:1"
+    store = dropped.Dropped(tmp_path)
+    store.remember(good, "wb-2", "bleibt", [])
+    store.drop(good, "wb-2", "reset")
+    store.save(good)
+    path.write_text(bad if isinstance(bad, str) else json.dumps({**data, **bad}), encoding="utf-8")
+    assert [e["text"] for e in dropped.Dropped(tmp_path).public(good)] == ["bleibt"]
+
+
+def test_values_of_the_wrong_kind_do_not_break_the_snapshot(tmp_path):
+    from plugins.platforms.werkbank import dropped, uploads
+
+    path, data = _stored(tmp_path)
+    data["items"][0]["files"] = [{"id": ["x"], "name": "a"}, {"id": "up_1", "name": "b"}]
+    data["items"][0]["ts"] = float("nan")
+    path.write_text(json.dumps(data), encoding="utf-8")
+    (entry,) = dropped.Dropped(tmp_path).public(KEY_SESSION, uploads.Uploads(tmp_path))
+    assert [f["name"] for f in entry["attachments"]] == ["b"] and entry["ts"] == 0.0
+
+
+def test_a_broken_file_goes_after_the_age_limit(tmp_path):
+    from plugins.platforms.werkbank import dropped
+
+    path, data = _stored(tmp_path)
+    now = [path.stat().st_mtime]
+    foreign = path.with_name("0" * 32 + ".json")                 # valid content under the wrong name
+    outside = tmp_path / "outside.json"
+    outside.write_text("bleibt", encoding="utf-8")
+    link = path.with_name("1" * 32 + ".json")
+
+    def spoil():
+        path.write_text("{", encoding="utf-8")
+        foreign.write_text(json.dumps(data), encoding="utf-8")
+        for p in (path, foreign):
+            os.utime(p, (now[0], now[0]))
+    spoil()
+    link.symlink_to(outside)
+    os.utime(link, (now[0], now[0]), follow_symlinks=False)
+    store = dropped.Dropped(tmp_path, clock=lambda: now[0])
+    assert path.exists() and foreign.exists() and link.is_symlink(), "young: somebody may want to look"
+    now[0] += dropped.MAX_AGE_S + 1
+    store.public(KEY_SESSION)                                    # a gateway that keeps running
+    assert not path.exists() and not foreign.exists() and not link.is_symlink()
+    assert outside.read_text(encoding="utf-8") == "bleibt"
+
+    spoil()
+    now[0] += dropped.MAX_AGE_S + 1
+    dropped.Dropped(tmp_path, clock=lambda: now[0])              # and at a start
+    assert not path.exists() and not foreign.exists()
+
+
+def test_a_broken_file_written_anew_is_a_store_again(tmp_path):
+    from plugins.platforms.werkbank import dropped
+
+    path, _data = _stored(tmp_path)
+    path.write_text("{", encoding="utf-8")
+    now = [path.stat().st_mtime]
+    store = dropped.Dropped(tmp_path, clock=lambda: now[0])
+    now[0] += dropped.MAX_AGE_S - 10
+    store.remember(KEY_SESSION, "wb-2", "neu", [])
+    store.drop(KEY_SESSION, "wb-2", "reset")
+    store.save(KEY_SESSION)
+    now[0] += dropped._SWEEP_S + 20
+    assert [e["text"] for e in store.public(KEY_SESSION)] == ["neu"]
+    assert [e["text"] for e in dropped.Dropped(tmp_path, clock=lambda: now[0]).public(KEY_SESSION)] == ["neu"]

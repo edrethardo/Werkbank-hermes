@@ -9,8 +9,9 @@ device. Nothing of it has to live in a browser.
   ``user.dropped`` needs.
 * ``drop`` — it becomes a held entry. ``save`` writes the session's file: ``<home>/plugin-data/werkbank/
   dropped/<sha256 of the key>.json`` (directory 0700, file 0600), so it outlives a restart and ``/new``.
-* ``take`` / ``settle`` — sending it again. While it is on its way the entry is marked on disk and not
-  shown; a gateway that dies in between shows it again with the reason ``error`` (it may have arrived).
+* ``take`` / ``settle`` — sending it again. While it is on its way the entry is marked on disk (with the
+  token of that one send: only its own ``settle`` counts) and not shown; a gateway that dies in between
+  shows it again with the reason ``error`` (it may have arrived).
 * An entry that was sent again, discarded or ran after all leaves its id behind (no text): a card still
   open on another device gets a 409 then, also after a restart, never a second turn.
 
@@ -23,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -31,7 +33,7 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from .keyfile import KeyFileError, _tighten_dir, key_dir
 
@@ -50,6 +52,10 @@ _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")     # = server.ID_RE
 _FILE_FIELDS = ("id", "name", "type", "size", "kind", "poster")
 
 NONE, HELD, GONE = "none", "held", "gone"
+
+
+class NotWritten(Exception):
+    """The disk refused a discard: the message is still held."""
 
 
 class _Session:
@@ -71,7 +77,10 @@ def _bytes(text: Optional[str]) -> int:
 
 
 def _number(value: Any) -> float:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return 0.0
+    number = float(value)                                        # OverflowError: the file is broken
+    return number if math.isfinite(number) else 0.0
 
 
 class Dropped:
@@ -87,6 +96,8 @@ class Dropped:
         self._pending: "OrderedDict[Tuple[str, str], Dict[str, Any]]" = OrderedDict()
         self._pending_chars = 0
         self._swept = 0.0
+        self._sends = 0                                          # the last token of ``take``
+        self._broken: Set[Path] = set()                          # unreadable files, gone after MAX_AGE_S
         self._load()
         self._sweep()
 
@@ -121,7 +132,7 @@ class Dropped:
             session.gone.pop(cmid, None)
             session.items[cmid] = {"text": entry.get("text"), "files": list(entry.get("files") or []),
                                    "ts": entry.get("ts") or now, "dropped_at": now,
-                                   "reason": str(reason or "")[:60], "sending": False}
+                                   "reason": str(reason or "")[:60], "sending": 0}
             session.touched = now
             while len(session.items) > MAX_ENTRIES:
                 session.items.popitem(last=False)
@@ -134,32 +145,37 @@ class Dropped:
                 item["text"] = None
 
     # -- sent again -----------------------------------------------------------------------------
-    def take(self, session_key: str, cmid: str) -> str:
-        """The board sends *cmid*: ``held`` (its entry is on its way now, :meth:`settle` follows), ``gone``
-        (it was sent again or discarded before: refuse it) or ``none`` (an ordinary message)."""
+    def take(self, session_key: str, cmid: str) -> Tuple[str, int]:
+        """The board sends *cmid*: ``held`` (its entry is on its way now, :meth:`settle` follows with the
+        returned token), ``gone`` (it was sent again or discarded before: refuse it) or ``none`` (an
+        ordinary message). The token is 0 unless ``held``."""
         with self._lock:
             session = self._sessions.get(session_key)
             if session is None:
-                return NONE
+                return NONE, 0
             if cmid in session.gone:
-                return GONE
+                return GONE, 0
             if cmid not in session.items:
-                return NONE
-            session.items[cmid]["sending"] = True
+                return NONE, 0
+            self._sends += 1
+            token = session.items[cmid]["sending"] = self._sends
         self.save(session_key)
-        return HELD
+        return HELD, token
 
-    def settle(self, session_key: str, cmid: str, accepted: bool) -> None:
-        """The outcome of a ``held`` send. An entry that was dropped again meanwhile is a new one and stays."""
+    def settle(self, session_key: str, cmid: str, token: int, accepted: bool) -> None:
+        """The outcome of the ``held`` send *token*. The id is free before its sender is done (refused, or
+        dropped again), so the entry may be a new one or on its way with another device: then it stays."""
+        if not token:
+            return
         with self._lock:
             session = self._sessions.get(session_key)
             entry = session.items.get(cmid) if session else None
-            if entry is None or not entry["sending"]:
+            if entry is None or entry["sending"] != token:
                 return
             if accepted:
                 session.leave(cmid, self.clock())
             else:
-                entry["sending"] = False
+                entry["sending"] = 0
         self.save(session_key)
 
     def ran(self, session_key: str, cmids: Iterable[Any]) -> None:
@@ -174,14 +190,21 @@ class Dropped:
 
     # -- discarded ------------------------------------------------------------------------------
     def discard(self, session_key: str, cmid: str) -> Optional[List[str]]:
-        """The upload ids of the discarded entry; ``None`` when there is none (or it is being sent)."""
+        """The upload ids of the discarded entry; ``None`` when there is none (or it is being sent).
+        :class:`NotWritten` when the disk refuses: a restart would bring it back, so it stays."""
         with self._lock:
             session = self._sessions.get(session_key)
             entry = session.items.get(cmid) if session else None
             if entry is None or entry["sending"]:
                 return None
             session.leave(cmid, self.clock())
-        self.save(session_key)
+        if not self.save(session_key):
+            with self._lock:
+                if cmid not in session.items:                    # else: dropped once more meanwhile
+                    session.gone.pop(cmid, None)
+                    session.items[cmid] = entry
+                    session.items = OrderedDict(sorted(session.items.items(), key=lambda i: i[1]["dropped_at"]))
+            raise NotWritten
         return [f["id"] for f in entry["files"] if isinstance(f.get("id"), str)]
 
     # -- read -----------------------------------------------------------------------------------
@@ -218,13 +241,24 @@ class Dropped:
                     changed.append(key)
         for key in changed:
             self.save(key)
+        with self._io:                                           # its text must not outlive the limit either
+            for path in list(self._broken):
+                try:
+                    if now - path.lstat().st_mtime <= MAX_AGE_S:
+                        continue
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    continue
+                self._broken.discard(path)
 
     # -- disk -----------------------------------------------------------------------------------
     def _path(self, session_key: str) -> Path:
         return self.folder / (hashlib.sha256(session_key.encode("utf-8", "replace")).hexdigest()[:32] + ".json")
 
-    def save(self, session_key: str) -> None:
-        """Write the session's file. A disk that refuses is logged; the memory stays right."""
+    def save(self, session_key: str) -> bool:
+        """Write the session's file. A disk that refuses is logged (``False``); the memory stays right."""
         with self._io:
             with self._lock:
                 victims = [session_key]
@@ -247,8 +281,11 @@ class Dropped:
                     self._path(key).unlink(missing_ok=True)
                 if data is not None:
                     self._write(self._path(session_key), data)
+                    self._broken.discard(self._path(session_key))
             except (OSError, KeyFileError) as exc:
                 logger.warning("werkbank: dropped messages not written to disk (%s)", type(exc).__name__)
+                return False
+        return True
 
     def _write(self, path: Path, data: bytes) -> None:
         _tighten_dir(self.folder.parent)
@@ -280,11 +317,13 @@ class Dropped:
                 continue
             try:
                 key, session = self._read(path)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                if self._path(key) != path:
+                    raise ValueError("not this session's file")
+            except Exception:                        # whatever is in it: the plugin starts without it
                 logger.warning("werkbank: a file of dropped messages is not readable, ignored")
+                self._broken.add(path)
                 continue
-            if self._path(key) == path:
-                self._sessions[key] = session
+            self._sessions[key] = session
 
     @staticmethod
     def _read(path: Path) -> Tuple[str, _Session]:
@@ -294,6 +333,8 @@ class Dropped:
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE:
                 raise ValueError("not a store file")
             data = json.loads(handle.read(MAX_FILE).decode("utf-8"))
+        if not isinstance(data["session_key"], str):
+            raise ValueError("no session key")
         session = _Session()
         session.touched = _number(data.get("touched"))
         for e in data["items"]:
@@ -302,10 +343,10 @@ class Dropped:
             session.items[e["id"]] = {
                 "text": e["text"] if isinstance(e.get("text"), str) else None,
                 "files": [{k: f[k] for k in _FILE_FIELDS if k in f} for f in e.get("files") or []
-                          if isinstance(f, dict)],
+                          if isinstance(f, dict) and isinstance(f.get("id"), str)],
                 "ts": _number(e.get("ts")), "dropped_at": _number(e.get("dropped_at")),
                 # the process ended while it was being sent again: it may have arrived
-                "reason": "error" if e.get("sending") else str(e.get("reason") or "")[:60], "sending": False}
+                "reason": "error" if e.get("sending") else str(e.get("reason") or "")[:60], "sending": 0}
         for cmid, at in data["gone"]:
             if isinstance(cmid, str):
                 session.gone[cmid] = _number(at)
