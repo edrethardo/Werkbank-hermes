@@ -24,15 +24,15 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from collections.abc import MutableMapping
+
+from hermes_constants import RUN_IDENTITY_ENV
 
 logger = logging.getLogger("cli")
 
 ENV_FLAG = "HERMES_CHAT_IN_PROCESS"
 # Either one marks a run a Werkbank board dispatched (its host_proof.WORKER_MARKERS).
 RUN_MARKERS = ("WERKBANK_RUN_ID", "WERKBANK_CAPABILITY")
-# One dispatched run's identity. A daemon must never carry it: every later session would inherit it.
-RUN_IDENTITY_ENV = (*RUN_MARKERS, "WERKBANK_TICKET_ID", "WERKBANK_TICKETS_DIR", "WERKBANK_KEEP_REFS",
-                    "WERKBANK_SESSION_ID", "WERKBANK_PROJECT", "WERKBANK_CONTEXT_PACK", "WERKBANK_CONTEXT_PACK_ID", ENV_FLAG)
 # ``AIAgent`` call kwargs only the gateway-backed stand-in (``GatewayAgent``) knows.
 _GATEWAY_ONLY_KWARGS = ("push_reasoning", "connection_update_callback", "model_confirm_callback",
                         "modal_withdraw_callback", "one_turn", "one_turn_reasoning", "one_turn_alias")
@@ -70,11 +70,17 @@ def refuse(what: str) -> None:
     sys.exit(2)
 
 
-def without_run_identity(env: dict) -> dict:
+def without_run_identity(env: MutableMapping[str, str]) -> MutableMapping[str, str]:
     """Drop one dispatched run's identity from a daemon's environment, in place; returns *env*."""
     for name in RUN_IDENTITY_ENV:
         env.pop(name, None)
     return env
+
+
+def drop_run_identity() -> None:
+    """A gateway starting in THIS process: every later session would inherit the identity it was
+    launched with (``hermes gateway run`` typed in a worker's shell). Call before plugins and tools load."""
+    without_run_identity(os.environ)
 
 
 def session_store():
