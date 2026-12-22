@@ -2734,6 +2734,9 @@ def _prepare_agent_startup(args) -> None:
     if getattr(args, "sandbox_config", None):  # its pin holds in this process only, never in the gateway
         from hermes_cli.cli_in_process import force
         force()
+    if args.command == "gateway" and _agent_subcommand_selected(args):  # before the discovery below
+        from hermes_cli.cli_in_process import drop_run_identity
+        drop_run_identity()
     if args.command in {None, "chat"} and _bypass_chat_launch(args):
         # Bypass launches are frozen by the gateway owner and executed out of process. This
         # client is a transport: no env mutation (it would ride into an authority spawn),

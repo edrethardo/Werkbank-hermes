@@ -5007,6 +5007,8 @@ async def _host_attach_or_none(replace: bool, force: bool = False) -> Optional[b
 async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False,
                         verbosity: Optional[int] = 0, force: bool = False, idle_exit: bool = False) -> bool:
     """Run the process lifecycle; the runner facade remains the public entrypoint."""
+    from hermes_cli.cli_in_process import drop_run_identity
+    drop_run_identity()  # ``python -m gateway.run`` and embedders never pass hermes_cli
     global _GATEWAY_PROCESS_STARTED
     _GATEWAY_PROCESS_STARTED = True  # fork: werkbank-chat — set before bootstrap loads the platform plugins
     from gateway.run_bootstrap import start_gateway as bootstrap

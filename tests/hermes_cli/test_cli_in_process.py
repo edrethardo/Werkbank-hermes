@@ -193,6 +193,101 @@ def test_gateway_started_from_a_worker_carries_no_run_identity(monkeypatch, tmp_
     assert [name for name in seen if name in cli_in_process.RUN_IDENTITY_ENV] == []
 
 
+def _set_run_identity(monkeypatch):
+    for name in cli_in_process.RUN_IDENTITY_ENV:
+        monkeypatch.setenv(name, "of-this-run")
+
+
+def _run_identity_left():
+    return [name for name in cli_in_process.RUN_IDENTITY_ENV if name in os.environ]
+
+
+@pytest.mark.parametrize("name", cli_in_process.RUN_IDENTITY_ENV)
+def test_run_identity_cannot_be_persisted(name):
+    """In ``.env`` it would mark every later process of the profile, the gateway included, as that run."""
+    from hermes_cli.config import validate_env_var_name_for_write
+    with pytest.raises(ValueError, match="denylist"):
+        validate_env_var_name_for_write(name)
+
+
+@pytest.mark.parametrize("launched_as_worker", [False, True])
+def test_run_identity_in_dotenv_is_ignored(monkeypatch, tmp_path, launched_as_worker):
+    from hermes_cli import config
+    from hermes_cli.env_loader import load_hermes_dotenv
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".env").write_text("".join(f"{name}=planted\n" for name in cli_in_process.RUN_IDENTITY_ENV)
+                               + "WB1801_ORDINARY=loaded\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("WB1801_ORDINARY", raising=False)
+    for name in cli_in_process.RUN_IDENTITY_ENV:
+        monkeypatch.delenv(name, raising=False)
+    if launched_as_worker:
+        _set_run_identity(monkeypatch)
+    expected = {name: os.environ.get(name) for name in cli_in_process.RUN_IDENTITY_ENV}
+    try:
+        load_hermes_dotenv(hermes_home=home)
+        assert os.environ["WB1801_ORDINARY"] == "loaded"
+        assert {name: os.environ.get(name) for name in cli_in_process.RUN_IDENTITY_ENV} == expected
+        config.reload_env()
+        assert {name: os.environ.get(name) for name in cli_in_process.RUN_IDENTITY_ENV} == expected
+    finally:
+        os.environ.pop("WB1801_ORDINARY", None)
+        for name, value in expected.items():
+            if value is None:
+                os.environ.pop(name, None)
+
+
+def test_gateway_run_drops_the_identity_before_plugin_discovery(monkeypatch):
+    """``hermes gateway run`` typed in a worker's own shell never passes ``spawn_unmanaged_gateway``."""
+    from hermes_cli import main, plugins
+    _set_run_identity(monkeypatch)
+    seen = []
+    monkeypatch.setattr(plugins, "start_background_plugin_discovery", lambda: seen.append(_run_identity_left()))
+    main._prepare_agent_startup(SimpleNamespace(command="gateway", gateway_command="run"))
+    assert seen == [[]]
+
+
+def test_worker_chat_keeps_its_identity_through_startup(monkeypatch):
+    from hermes_cli import main, plugins
+    _set_run_identity(monkeypatch)
+    seen = []
+    monkeypatch.setattr(plugins, "start_background_plugin_discovery", lambda: seen.append(_run_identity_left()))
+    main._prepare_agent_startup(_parse(["chat", "-q", "x"]))
+    assert seen == [list(cli_in_process.RUN_IDENTITY_ENV)]
+
+
+def test_foreground_gateway_drops_the_identity_first(monkeypatch):
+    """``run_gateway`` is also reached without ``_prepare_agent_startup`` (``gateway restart``)."""
+    from hermes_cli import gateway
+    _set_run_identity(monkeypatch)
+    seen = []
+
+    def first_step():
+        seen.append(_run_identity_left())
+        raise SystemExit(0)
+    monkeypatch.setattr(gateway, "_guard_official_docker_root_gateway", first_step)
+    with pytest.raises(SystemExit):
+        gateway.run_gateway()
+    assert seen == [[]]
+
+
+def test_start_gateway_drops_the_identity_before_bootstrap(monkeypatch):
+    """``python -m gateway.run`` and embedders enter here; bootstrap loads plugins and tools."""
+    import asyncio
+    from gateway import run, run_bootstrap
+    _set_run_identity(monkeypatch)
+    seen = []
+
+    async def bootstrap(*args):
+        seen.append(_run_identity_left())
+        return True
+    monkeypatch.setattr(run_bootstrap, "start_gateway", bootstrap)
+    monkeypatch.setattr(run, "_GATEWAY_PROCESS_STARTED", False)
+    assert asyncio.run(run.start_gateway()) is True
+    assert seen == [[]]
+
+
 def test_sandbox_config_selects_the_in_process_run(monkeypatch):
     """Its strict-Docker pin holds in this process only; a gateway turn ran the tools on the host."""
     from hermes_cli import main, sandbox_config

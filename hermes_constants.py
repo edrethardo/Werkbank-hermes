@@ -871,7 +871,14 @@ def socket_safe_tmpdir() -> str:
 # ``hermes_cli.config.reload_env``, ``agent.secret_sources.registry.apply_all`` (reported as
 # ``skipped_protected``) and ``onepassword.apply_onepassword_secrets``; refused by the ``.env``
 # writers (``validate_env_var_name_for_write``) and never mirrored by ``_publish_env_value``.
-LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME"})
+#
+# fork (WB-1801): one dispatched Werkbank run's identity. The dispatcher sets it on that run's process
+# only; from a ``.env`` it would mark every later process of the profile, the gateway included, as
+# that run. A daemon drops it at start (``hermes_cli.cli_in_process.drop_run_identity``).
+RUN_IDENTITY_ENV = ("WERKBANK_RUN_ID", "WERKBANK_CAPABILITY", "WERKBANK_TICKET_ID", "WERKBANK_TICKETS_DIR",
+                    "WERKBANK_KEEP_REFS", "WERKBANK_SESSION_ID", "WERKBANK_PROJECT", "WERKBANK_CONTEXT_PACK",
+                    "WERKBANK_CONTEXT_PACK_ID", "HERMES_CHAT_IN_PROCESS")
+LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME", *RUN_IDENTITY_ENV})
 
 
 def is_launch_only_env_key(name: str) -> bool:
