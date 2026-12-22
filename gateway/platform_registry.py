@@ -228,6 +228,8 @@ class PlatformRegistry:
         # importing the adapter so ``gateway.platform_activation`` can tell a configured platform
         # from an unconfigured one. A hint only: a stale entry costs one extra import, never a miss.
         self._activation_env: dict[str, frozenset[str]] = {}
+        # fork: werkbank-chat (WB-1801) — platform name -> the ``plugins.entries`` keys of its platform plugin.
+        self._plugin_keys: dict[str, frozenset[str]] = {}
 
     @staticmethod
     def current_scope_key() -> str:
@@ -275,6 +277,15 @@ class PlatformRegistry:
         names = frozenset(str(n).strip() for n in env_names or () if str(n).strip())
         with self._lock:
             self._activation_env[name] = self._activation_env.get(name, frozenset()) | names
+
+    def note_plugin_keys(self, name: str, keys) -> None:  # fork: werkbank-chat (WB-1801)
+        """Record the exact names of the ``kind: platform`` manifest behind a deferred platform."""
+        with self._lock:
+            self._plugin_keys[name] = self._plugin_keys.get(name, frozenset()) | frozenset(k for k in keys if k)
+
+    def plugin_keys(self, name: str) -> frozenset[str]:  # fork: werkbank-chat (WB-1801)
+        with self._lock:
+            return self._plugin_keys.get(name, frozenset())
 
     def activation_env(self, name: str) -> frozenset[str]:
         with self._lock:

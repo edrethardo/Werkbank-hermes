@@ -13,6 +13,7 @@ configuring that platform, so they materialize only names with *activation evide
 * an env var (process env, the profile ``.env``, or the active secret scope) under the platform's
   prefix (``TELEGRAM_*``, ``GOOGLE_CHAT_*``) or named in its manifest ``requires_env``
   (``TWILIO_*`` for sms);
+* fork (WB-1801): ``plugins.entries.<key>.enabled: true`` for exactly its platform plugin;
 * a credential-pool record for it in the profile ``auth.json`` (Photon stores project creds there).
 
 The rule over-approximates on purpose: a false positive costs one import, a false negative would
@@ -82,20 +83,18 @@ def _matches(name: str, candidates: Iterable[str]) -> bool:
     return any(c.lower() == lowered or c.lower().startswith(lowered + "_") for c in candidates)
 
 
-def _enabled_plugin_entry_names(yaml_cfg: Any) -> set[str]:
+def _enabled_plugin_entry_keys(yaml_cfg: Any) -> set[str]:
     """fork: werkbank-chat (WB-1801) — ``plugins.entries.<key>.enabled: true`` is activation evidence too.
     A platform plugin without a messaging adapter (``platforms/werkbank``: a hook and a local port) has no
     ``platforms.<name>`` block, env prefix or credential pool; its own enabled entry IS its config block.
-    Only an explicit ``enabled: true`` counts, never a mere consent key (``allow_gateway_injection``)."""
+    Only an explicit ``enabled: true`` counts, never a mere consent key (``allow_gateway_injection``), and
+    only for the ``kind: platform`` plugin of exactly that key or manifest name
+    (``PlatformRegistry.plugin_keys``): ``telegram_tools`` or ``memory/slack_x`` configure no platform."""
     plugins = yaml_cfg.get("plugins") if isinstance(yaml_cfg, dict) else None
     entries = plugins.get("entries") if isinstance(plugins, dict) else None
     if not isinstance(entries, dict):
         return set()
-    names: set[str] = set()
-    for key, value in entries.items():
-        if isinstance(value, dict) and value.get("enabled") is True:
-            names.update({str(key), str(key).rsplit("/", 1)[-1]})
-    return names
+    return {str(key) for key, value in entries.items() if isinstance(value, dict) and value.get("enabled") is True}
 
 
 def _legacy_gateway_json_names(home: Path) -> set[str]:
@@ -131,7 +130,7 @@ def activation_predicate(
         except Exception:
             logger.debug("platform activation: config.yaml unreadable", exc_info=True)
     blocks = _yaml_block_names(yaml_cfg) | {str(getattr(n, "value", n)) for n in platform_names}
-    blocks |= _enabled_plugin_entry_names(yaml_cfg)  # fork: werkbank-chat (WB-1801)
+    enabled_plugins = _enabled_plugin_entry_keys(yaml_cfg)  # fork: werkbank-chat (WB-1801)
     if home is not None:
         blocks |= _legacy_gateway_json_names(home)
     env = _env_names(home)
@@ -141,6 +140,8 @@ def activation_predicate(
     def has_evidence(name: str) -> bool:
         if _matches(name, blocks) or _matches(name, pools):
             return True
+        if enabled_plugins and registry is not None and enabled_plugins & registry.plugin_keys(name):
+            return True  # fork: werkbank-chat (WB-1801)
         prefix = name.upper().replace("-", "_") + "_"
         if any(e.startswith(prefix) for e in upper_env):
             return True

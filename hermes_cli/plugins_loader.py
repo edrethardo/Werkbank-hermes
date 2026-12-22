@@ -409,6 +409,8 @@ class PluginLoaderMixin:
             # importing the adapter; see gateway.platform_activation.
             platform_registry.note_activation_env(
                 platform_name, [e.get("name") if isinstance(e, dict) else e for e in manifest.requires_env or ()])
+            # fork: werkbank-chat (WB-1801) — only ``kind: platform`` manifests get here.
+            platform_registry.note_plugin_keys(platform_name, (lookup_key, manifest.name))
             current = platform_registry.snapshot_registration(platform_name, scope=scope)
             if current[0] is None and current[1] is _loader:
                 self._plugin_platform_names.add(platform_name)
