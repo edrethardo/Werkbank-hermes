@@ -624,9 +624,18 @@ _AUTH_GATE_RE = re.compile(r"uthorization", re.IGNORECASE)
 # Consume only bounded escape spellings so JSON/repr/URL separators survive
 # verbatim; their last letter/digit is not the token's logical left neighbor.
 # An ANSI CSI control (colored output), raw or JSON/repr-escaped, is a separator too.
+# fork (WB-1801): right after a letter or underscore (``tok_12345678:AA…``) only a token-shaped body
+# counts: the ``AA`` every issued token starts with, or exactly 35 characters mixing lower, upper and
+# digits. A business key such as ``job-a12345678:q-<hash>`` stays whole.
+_TELEGRAM_GLUED_BODY = (
+    r"(?:AA[-A-Za-z0-9_]{28}"
+    r"|(?=[-A-Z0-9_]{0,34}[a-z])(?=[-a-z0-9_]{0,34}[A-Z])(?=[-A-Za-z_]{0,34}[0-9])[-A-Za-z0-9_]{35}(?![-A-Za-z0-9_]))"
+)
+_TELEGRAM_GLUED_BODY_RE = re.compile(_TELEGRAM_GLUED_BODY)
 _TELEGRAM_RE = re.compile(
     r"(?P<boundary>\\[nrtbfv]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|"
-    r"\\U[0-9a-fA-F]{8}|%[0-9a-fA-F]{2}|(?P<csi>(?:\x1b|\\x1b|\\u001[bB]|\\033)\[[0-?]*[ -/]*[@-~])|(?<![A-Za-z_\d]))"
+    r"\\U[0-9a-fA-F]{8}|%[0-9a-fA-F]{2}|(?P<csi>(?:\x1b|\\x1b|\\u001[bB]|\\033)\[[0-?]*[ -/]*[@-~])|(?<![A-Za-z_\d])"
+    rf"|(?<=[A-Za-z_])(?=(?:bot)?\d{{8,}}+:{_TELEGRAM_GLUED_BODY}))"
     r"(?P<bot>bot)?(?P<id>\d{8,}):(?P<body>[-A-Za-z0-9_]{30,})"
 )
 
@@ -634,7 +643,7 @@ _TELEGRAM_RE = re.compile(
 def _redact_telegram_token(match: re.Match) -> str:
     boundary = match.group("boundary")
     # Encoded identifier characters are still identifiers, not separators.
-    if len(boundary) > 2 and not match.group("csi"):
+    if len(boundary) > 2 and not match.group("csi") and not _TELEGRAM_GLUED_BODY_RE.match(match.group("body")):
         value = int(boundary[1:] if boundary[0] == "%" else boundary[2:], 16)
         if value > 0x10FFFF:
             return match.group(0)

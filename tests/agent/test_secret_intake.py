@@ -44,6 +44,13 @@ def test_detects_known_shapes(secret, art):
     assert [(text[f.start:f.end], f.art) for f in found] == [(secret, art)]
 
 
+@pytest.mark.parametrize("left", ["tok_", "a", "Z", "_", "mybot", "bot"])
+def test_detects_a_telegram_token_glued_to_an_identifier(left):
+    text = f"bitte nimm {left}{FAKE_BOT} für das Setup"
+    assert [(text[f.start:f.end], f.art) for f in si.find_secrets(text)] == [(FAKE_BOT, "telegram-bot-token")]
+    assert si.intake(text, "s1", surface="test").text == f"bitte nimm {left}[GEHEIMNIS:telegram-bot-token-1] für das Setup"
+
+
 @pytest.mark.parametrize("text,value", [
     ("password=" + FAKE_PW, FAKE_PW),
     ("Mein Passwort: " + FAKE_PW + " danke", FAKE_PW),
@@ -106,6 +113,8 @@ FALSE_ALARMS = [
     "secret=MY_APP_SECRET_KEY",
     "pw = request.form.get",
     "OLDPWD=/home/user",
+    "ITEM-000042:job-a12345678:q-" + "a" * 32,   # a business key, not a Telegram token (WB-1801)
+    "run_12345678:Report-2026-12-Quartal-Zusammenfassung-final",
     "PWD=Projekt-Alpha2",   # no path shape: only the missing ``pwd`` keyword keeps this quiet
 ]
 

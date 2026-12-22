@@ -88,6 +88,41 @@ def test_token_boundary_still_masks_token_and_neighbor(left, bot_prefix):
     assert neighbor not in result
 
 
+# fork (WB-1801): a token glued to a letter or underscore is a credential when its body is token-shaped.
+_GLUED_BODIES = ["AA" + "Fake_7-" * 4 + "Fake7", "Qz" + "Fake_7-" * 4 + "Fake7"]  # 35 characters, like the real ones
+
+
+@pytest.mark.parametrize("mode", ["normal", "code", "terminal", "egress"])
+@pytest.mark.parametrize("body", _GLUED_BODIES)
+@pytest.mark.parametrize("left", ["tok_", "a", "Z", "_", "mybot", "x_bot", r"\u0061", "%5F"])
+def test_token_glued_to_an_identifier_is_masked(left, body, mode):
+    neighbor = "ghp_" + "y" * 36
+    result = _redact(f"nimm {left}12345678:{body} {neighbor}", mode)
+    assert result.startswith(f"nimm {left}12345678:***")
+    assert "Fake_7-" not in result and neighbor not in result
+
+
+@pytest.mark.parametrize("body", [
+    "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",  # a hash
+    "0f86d081884c7d659a2feaa0c55ad015a3b",                               # 35 characters, one case
+    "Report-2026-12-Quartal-Zusammenfassung-final",                      # a readable title
+])
+@pytest.mark.parametrize("left", ["job-a", "run_", r"\u0061"])
+def test_glued_business_key_is_kept(left, body):
+    payload = f"{left}12345678:{body}"
+    assert redact_sensitive_text(payload, force=True) == payload
+
+
+@pytest.mark.parametrize("unit", ["a" + "0" * 100_000, "a12345678" * 12_000, "a12345678:" * 12_000,
+                                  "a12345678:" + "b1234567" * 12_000])
+def test_glued_digit_runs_complete_fast(unit):
+    import time
+
+    start = time.perf_counter()
+    redact_sensitive_text("dump: " + unit + "\n", force=True)
+    assert time.perf_counter() - start < 2.0
+
+
 def test_cron_stdout_preserves_identity_and_masks_adjacent_token(tmp_path, monkeypatch):
     from cron.monitor import check_monitor
 
