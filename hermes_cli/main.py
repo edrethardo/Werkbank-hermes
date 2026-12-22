@@ -1262,8 +1262,11 @@ def _resolve_continue_arg(args, *, use_tui: bool) -> None:
                 # --create-if-missing: no session matches the title — create a new session with that title
                 # and proceed. See #86794. The classic CLI's gateway writes it (the single writer);
                 # the TUI keeps main's local row.
+                from hermes_cli import cli_in_process
                 if use_tui:
                     new_sid = _create_titled_session(continue_val)
+                elif cli_in_process.in_process_run():
+                    new_sid = cli_in_process.create_titled_session(continue_val)
                 else:
                     from hermes_cli.gateway_session_store import create_titled_session
                     new_sid = create_titled_session(continue_val)
@@ -1539,16 +1542,24 @@ def _apply_sandbox_config(args) -> None:
         print(f"Error: --sandbox-config refused: {exc}", file=sys.stderr)
         sys.exit(2)
     sandbox_config.apply_sandbox_config(cfg)
+    from hermes_cli.cli_in_process import force
+    force()  # a gateway turn would run its tools under the gateway's policy, on the host
     args.cli = True  # classic in-process REPL/one-shot only (display.interface: tui must not win)
 
 
 def cmd_chat(args):
     """Run interactive chat CLI."""
     _apply_sandbox_config(args)
+    from hermes_cli import cli_in_process
     from hermes_cli.stream_json import stream_json_requested
+    in_process = cli_in_process.in_process_run()
+    if in_process:
+        if what := cli_in_process.refusal(args):
+            cli_in_process.refuse(what)
+        args.cli = args.oneshot_exit = True  # answers and exits, whatever the profile's interface is
     # stream-json and the --safe-mode / --ignore-user-config bypass keep the transport client; the
     # classic CLI (interactive, -q/-Q) is main's HermesCLI with a gateway-backed agent (gateway_agent.py).
-    if stream_json_requested(args) or _bypass_chat_launch(args):
+    if not in_process and (stream_json_requested(args) or _bypass_chat_launch(args)):
         from hermes_cli.gateway_chat_startup import launch_gateway_chat
         sys.exit(launch_gateway_chat(args))
     _apply_safe_mode(args)
@@ -2705,8 +2716,10 @@ def _chat_runs_at_gateway(args) -> bool:
     """Every ``hermes`` / ``hermes chat`` turn (classic view, ``-q``, ``-z``, TUI) executes in the
     gateway, which discovers and owns MCP servers itself. Discovery in this client only spawns a
     second copy of every server and holds the cross-process discovery lock the cold-starting gateway
-    then waits on (measured 2.0 s with one stdio server) for tools nothing here ever calls."""
-    return args.command in {None, "chat"}
+    then waits on (measured 2.0 s with one stdio server) for tools nothing here ever calls.
+    A dispatched run (``cli_in_process``) is the exception: it runs its own turn and discovers its own."""
+    from hermes_cli.cli_in_process import in_process_run
+    return args.command in {None, "chat"} and not in_process_run()
 
 
 def _prepare_agent_startup(args) -> None:
@@ -2718,6 +2731,9 @@ def _prepare_agent_startup(args) -> None:
     # See #7994.
     if getattr(args, "yolo", False):
         os.environ["HERMES_YOLO_MODE"] = "1"
+    if getattr(args, "sandbox_config", None):  # its pin holds in this process only, never in the gateway
+        from hermes_cli.cli_in_process import force
+        force()
     if args.command in {None, "chat"} and _bypass_chat_launch(args):
         # Bypass launches are frozen by the gateway owner and executed out of process. This
         # client is a transport: no env mutation (it would ride into an authority spawn),
@@ -2858,6 +2874,9 @@ def _run_oneshot_from_args(args) -> None:
 
     Bypasses cli.py entirely; the transport launcher never returns.
     """
+    from hermes_cli.cli_in_process import in_process_run, refuse
+    if in_process_run():
+        refuse("-z")
     from hermes_cli.gateway_chat_startup import launch_gateway_chat
     sys.exit(launch_gateway_chat(args))
 

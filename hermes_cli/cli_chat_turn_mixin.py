@@ -94,6 +94,10 @@ class CLIChatTurnMixin:
         # A first-turn agent build shows in the live spinner (the spinner thread repaints it), never
         # as a scrollback line.
         initializing = t("cli.chat.initializing_agent") if self.agent is None else ""
+        from hermes_cli import cli_in_process
+        in_process = cli_in_process.in_process_run()
+        if initializing and in_process:  # a dispatcher's log parser cuts the echoed prompt at this line
+            _cprint(f"{_DIM}{initializing}{_RST}")
         if initializing:
             self._spinner_text = initializing
         try:
@@ -110,7 +114,12 @@ class CLIChatTurnMixin:
         message = self._chat_route_images(message, images)
 
         if isinstance(message, str) and not isinstance(message, TimelineNotification):
-            # ``@`` references are expanded once, by the gateway, against this session's cwd.
+            # ``@`` references are expanded once, by the gateway, against this session's cwd; an
+            # in-process run has no gateway turn, so it expands its own.
+            if in_process:
+                message, refused = cli_in_process.expand_references(self, message)
+                if refused is not None:
+                    return refused
             # Lone surrogates (rich-text clipboard paste) crash the OpenAI SDK's JSON serialization.
             from agent.message_sanitization import _sanitize_surrogates
             message = _sanitize_surrogates(message)

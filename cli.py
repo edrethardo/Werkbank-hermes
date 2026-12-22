@@ -487,6 +487,10 @@ def _run_cleanup(*, notify_session_finalize: bool = True):
         for step, swallow in _CLEANUP_STEPS:
             with suppress(swallow):
                 globals()[step]()
+        from hermes_cli import cli_in_process
+        for step, swallow in cli_in_process.cleanup_steps() if cli_in_process.in_process_run() else ():
+            with suppress(swallow):
+                step()
         if notify_session_finalize:
             cleanup_session_id = _active_agent_ref.session_id if _active_agent_ref else None
             if _should_emit_cleanup_session_finalize(cleanup_session_id):
@@ -1537,6 +1541,9 @@ def _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url
             toolsets_list = coding_selection(platform="cli", config=CLI_CONFIG)
         except Exception:
             toolsets_list = None
+        from hermes_cli import cli_in_process
+        if toolsets_list is None and cli_in_process.in_process_run():
+            toolsets_list = cli_in_process.default_toolsets(CLI_CONFIG)
 
     parsed_skills = _parse_skills_argument(skills)
 
@@ -1775,6 +1782,9 @@ def main(
         return
 
     # The worktree note is rendered by the gateway from the session's folder (agent/coding_context.py).
+    from hermes_cli import cli_in_process
+    if wt_info and cli_in_process.in_process_run():
+        cli.system_prompt = (cli.system_prompt or "") + cli_in_process.worktree_note(wt_info)
 
     if list_tools or list_toolsets:
         cli.show_banner()

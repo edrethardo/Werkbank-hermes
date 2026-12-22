@@ -176,7 +176,9 @@ def mirror_policy_to_environ(policy: Dict[str, str]) -> None:
 
 def _reset_for_tests() -> None:
     global _applied
+    from hermes_cli import cli_in_process
     from tools.terminal_scope import _clear_process_terminal_pin
 
     _applied = None
+    cli_in_process._forced = False
     _clear_process_terminal_pin()

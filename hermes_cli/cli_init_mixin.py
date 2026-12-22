@@ -145,7 +145,9 @@ class CLIInitMixin:
             max_lines=display.get("persistent_output_max_lines", 200),
         )
         from hermes_cli.cli_modern_layout import busy_input_mode_from_config, layout_from_config, set_active
-        self._modern_layout = layout_from_config(display)  # display.cli_layout: modern | classic
+        from hermes_cli.cli_in_process import in_process_run
+        # display.cli_layout: modern | classic. A dispatcher parses the log of its run: always the boxed one.
+        self._modern_layout = layout_from_config(display) and not in_process_run()
         set_active(self._modern_layout)
         # busy_input_mode: "interrupt" (redirect the run) | "queue" (next turn) | "steer" (inject mid-run).
         _bim = busy_input_mode_from_config(display)
@@ -426,8 +428,10 @@ class CLIInitMixin:
             # path a moment later from the REPL thread, and a second writer repeats the full
             # open (the /proc-wide deleted-WAL scan, ~4k readlinks) while the render thread
             # holds the GIL — that repeat was the post-banner freeze before the first prompt.
+            from hermes_cli import cli_in_process
             from hermes_cli.gateway_session_store import session_store
-            self._session_db = session_store()  # the gateway is the single writer
+            # The gateway is the single writer; a dispatched run writes its own session (cli_in_process).
+            self._session_db = (cli_in_process.session_store if cli_in_process.in_process_run() else session_store)()
         except Exception as e:
             # Without a store the transcript is NOT persisted while the chat looks healthy,
             # so surface it prominently rather than only logging.

@@ -256,7 +256,9 @@ class CLIAgentSetupMixin:
     def _ensure_runtime_credentials(self) -> bool:
         """Re-resolve provider credentials before agent use so key rotation / token
         refresh are picked up without restarting the CLI. False on auth failure."""
+        from contextlib import nullcontext
         from cli import ChatConsole, logger
+        from hermes_cli.cli_in_process import in_process_run
         from hermes_cli.runtime_provider import (
             deferred_token_mint, format_runtime_provider_error, resolve_runtime_provider)
         _primary_exc = None
@@ -265,8 +267,9 @@ class CLIAgentSetupMixin:
         self._credentials_rate_limited = False
         self._credentials_terminal = False
         # The gateway session runs the turn and mints its own short-lived OAuth token (Vertex); this
-        # process only routes, so it must not run a second JWT exchange per launch.
-        with deferred_token_mint():
+        # process only routes, so it must not run a second JWT exchange per launch. An in-process run calls
+        # the model itself.
+        with nullcontext() if in_process_run() else deferred_token_mint():
             try:
                 # target_model: the ladder's model-keyed rungs (Zen/Go api_mode, per-model
                 # api_mode) must see the model this CLI will actually send, not config's `default`,
@@ -638,9 +641,14 @@ class CLIAgentSetupMixin:
         """Build the agent on first use; when resuming, restore history from SQLite.
         Returns True on success."""
         from cli import ChatConsole, _cprint, logger
+        from hermes_cli import cli_in_process
         from hermes_cli.gateway_agent import GatewayAgent as AIAgent  # the gateway runs the turn
         if self.agent is not None:
             return True
+        in_process = cli_in_process.in_process_run()  # ... except a dispatched run's own
+        if in_process:
+            from functools import partial
+            AIAgent = partial(cli_in_process.build_agent, self)
 
         # Join the background preloaded-skills load (--skills/-s) BEFORE the agent
         # snapshots self.system_prompt below. No-op when nothing was requested.
@@ -654,7 +662,7 @@ class CLIAgentSetupMixin:
         if self._session_db is None:
             try:
                 from hermes_cli.gateway_session_store import session_store
-                self._session_db = session_store()
+                self._session_db = (cli_in_process.session_store if in_process else session_store)()
             except Exception as e:
                 logger.warning("SQLite session store not available — session will NOT be indexed: %s", e)
         try:
@@ -752,8 +760,9 @@ class CLIAgentSetupMixin:
             # subagent/background completion notice never splits the reply mid-paragraph.
             self.agent._print_fn = self._agent_status_print
             self.agent._finite = single_query_mode  # -q/-Q: a finite gateway admission (headless clarify)
-            from hermes_cli.gateway_tools import bind
-            bind(self.agent)  # main's dock / status bar / /stop read this session's gateway processes
+            if not in_process:
+                from hermes_cli.gateway_tools import bind
+                bind(self.agent)  # main's dock / status bar / /stop read this session's gateway processes
             # Hydrate credits notices at session OPEN (parity with the TUI) so a depletion
             # warning shows before the first message. Idempotent + fail-open in the helper.
             try:
