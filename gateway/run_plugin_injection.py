@@ -481,9 +481,9 @@ class GatewayPluginInjectionMixin:
                 from gateway.session_authorities import active_authority  # fork: werkbank-chat (WB-1801)
                 authority = active_authority(self)
 
-                async def admit():
+                async def admit(session_id):
                     return await self._admit_plugin_injection(
-                        adapter, source, session_key=session_key, session_id=entry.session_id,
+                        adapter, source, session_key=session_key, session_id=session_id,
                         content=content, plugin_id=plugin_id,
                         client_message_id=client_message_id, reply_to_message_id=reply_to_message_id,  # fork: werkbank-chat
                         media_urls=media_urls, media_types=media_types,  # fork: werkbank-chat
@@ -494,7 +494,7 @@ class GatewayPluginInjectionMixin:
                 else:  # fork: werkbank-chat (WB-1801)
                     if arrived is None or arrived[0] is not authority:
                         arrived = authority, authority.route_epoch(session_key)
-                    admitted = await admit()
+                    admitted = await admit(entry.session_id)
                     if admitted is None:
                         admitted = await self._run_in_process_plugin_turn(
                             authority, adapter, event, admit, stop_epoch=arrived[1])
@@ -527,7 +527,7 @@ class GatewayPluginInjectionMixin:
             if entry is None:
                 return False
             if await asyncio.to_thread(wake_route_envelope, authority, entry) is not None:
-                admitted = await admit()
+                admitted = await admit(entry.session_id)  # the route may have moved while this waited
                 if admitted is not None:
                     return admitted
             # No await from these checks to the adapter's session guard and the start mark.
