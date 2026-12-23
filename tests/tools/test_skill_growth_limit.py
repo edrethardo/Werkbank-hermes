@@ -6,6 +6,7 @@ very thing it asks for.
 """
 import json
 import logging
+import os
 import subprocess
 from contextlib import contextmanager
 
@@ -285,6 +286,24 @@ def test_a_symlink_to_skill_md_is_no_way_around_the_limit(skills):
     link.symlink_to("../SKILL.md")
     assert_refused(call({"name": "big", **resize(1), "file_path": "references/main.md"}), 50_000, 50_001)
     assert skills.chars("big") == 50_000
+    assert link.is_symlink() and os.readlink(link) == "../SKILL.md"
+
+
+@pytest.mark.require_symlinks
+@pytest.mark.parametrize("later", [
+    {"action": "write_file", "file_path": "references/more.md", "file_content": "x"}, resize(-1)],
+    ids=["supporting file", "too little cut"])
+def test_a_skill_md_that_is_a_link_is_rolled_back_where_it_points(skills, tmp_path, later):
+    """The growing write is not the last op, so the text already stands in the linked file when the call fails."""
+    skills.configure(LIMIT)
+    skills.seed("big", 50_000)
+    real = tmp_path / "elsewhere.md"
+    skills.file("big").rename(real)
+    skills.file("big").symlink_to(real)
+    text = real.read_bytes()
+    assert call({"name": "big", **resize(2)}, {"name": "big", **later})["success"] is False
+    assert real.read_bytes() == text
+    assert skills.file("big").is_symlink() and os.readlink(skills.file("big")) == str(real)
 
 
 def test_a_nested_skill_counts_as_a_new_skill(skills):

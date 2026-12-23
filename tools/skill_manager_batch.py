@@ -3,12 +3,16 @@
 through ``tools.skill_manager_tool`` so that module owns it."""
 
 from contextlib import suppress
+from contextvars import ContextVar
 import json
 import logging
 import posixpath
 import shutil
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
+
+from utils import atomic_write_bytes
 
 logger = logging.getLogger("tools.skill_manager_tool")
 
@@ -140,19 +144,50 @@ def _snapshot_skills(names, snap_root, find_skill, create_targets):
     ``create_targets`` maps a name with no skill yet to the dir its ``create`` op will use.
     An EMPTY pre-existing dir there has no SKILL.md to snapshot, yet create adopts it (see
     ``_create_skill``): record that it pre-dated the batch so rollback never rmtree()s it."""
-    snapshots = {}  # skill name -> (pre_dir or None, snapshot_dir or None, dir_pre_existed)
+    snapshots = {}  # skill name -> _Snapshot
     for nm in dict.fromkeys(names):  # ordered unique
         pre = find_skill(nm)
         pre_dir = Path(pre["path"]) if pre else None
         snap = snap_root / nm if pre_dir is not None and pre_dir.is_dir() else None
+        linked = None
         if snap is not None:
             try:
-                shutil.copytree(pre_dir, snap)
+                shutil.copytree(pre_dir, snap, symlinks=True)  # fork: werkbank (WB-1834) — a link stays a link
+                linked = _save_linked_skill_md(pre_dir, snap)
             except Exception as exc:
                 return None, f"Could not snapshot '{nm}' for atomic batch: {exc}"
         target = create_targets.get(nm) if pre is None else None
-        snapshots[nm] = (pre_dir, snap, target is not None and target.is_dir())
+        snapshots[nm] = _Snapshot(pre_dir, snap, target is not None and target.is_dir(), linked)
     return snapshots, None
+
+
+# fork: werkbank (WB-1834) — whether the running op of a batch changed the disk: a skill the call never wrote
+# is not put back, so what somebody else changed there meanwhile survives the refusal.
+_op_wrote: ContextVar[list[bool] | None] = ContextVar("hermes_skill_batch_op_wrote", default=None)
+
+
+def note_write() -> None:
+    """The running op is about to change the skill on disk. No-op outside a batch."""
+    if (wrote := _op_wrote.get()) is not None:
+        wrote[0] = True
+
+
+class _Snapshot(NamedTuple):
+    pre_dir: Path | None
+    snap: Path | None
+    dir_pre_existed: bool
+    linked: tuple[Path, Path] | None  # (file outside the skill that SKILL.md links to, its saved copy)
+
+
+def _save_linked_skill_md(pre_dir: Path, snap: Path) -> tuple[Path, Path] | None:
+    """Save the text of a SKILL.md that links to a file outside the skill: a write follows the link, and the
+    snapshot holds the link only. No other path can leave the skill (``_resolve_supporting_file``)."""
+    real = (pre_dir / "SKILL.md").resolve()
+    if real.is_relative_to(pre_dir.resolve()):
+        return None
+    saved = snap.with_name(f"{snap.name}.linked-SKILL.md")
+    shutil.copy2(real, saved)
+    return real, saved
 
 
 def _restore_snapshot(pre_dir, snap, post_dir, dir_pre_existed=False, written=()) -> None:
@@ -179,7 +214,7 @@ def _restore_snapshot(pre_dir, snap, post_dir, dir_pre_existed=False, written=()
             post_dir.rmdir()
         return
     if not post_exists:
-        shutil.copytree(snap, pre_dir)
+        shutil.copytree(snap, pre_dir, symlinks=True)
         return
     # Move the broken state aside and delete it only after the snapshot is
     # back, so a failed copytree (disk full, locked file) can't mean total loss.
@@ -187,7 +222,7 @@ def _restore_snapshot(pre_dir, snap, post_dir, dir_pre_existed=False, written=()
     shutil.rmtree(aside, ignore_errors=True)
     post_dir.rename(aside)
     try:
-        shutil.copytree(snap, pre_dir)
+        shutil.copytree(snap, pre_dir, symlinks=True)
     except Exception:
         # Restore failed: put the half-applied state back rather than nothing.
         shutil.rmtree(pre_dir, ignore_errors=True)
@@ -196,17 +231,22 @@ def _restore_snapshot(pre_dir, snap, post_dir, dir_pre_existed=False, written=()
     shutil.rmtree(aside, ignore_errors=True)
 
 
-def _rollback(snapshots, find_skill, results):
-    """Restore every snapshot. ``results`` are the ops applied so far (their name/file_path
-    tell an adopted dir's rollback which files were the batch's). Returns (note, failed)."""
+def _rollback(snapshots, find_skill, results, written_names):
+    """Restore the snapshot of every skill the batch wrote. ``results`` are the ops applied so far (their
+    name/file_path tell an adopted dir's rollback which files were the batch's). Returns (note, failed)."""
     notes = []
-    for nm, (pre_dir, snap, dir_pre_existed) in snapshots.items():
+    for nm, (pre_dir, snap, dir_pre_existed, linked) in snapshots.items():
+        if nm not in written_names:  # fork: werkbank (WB-1834)
+            continue
         written = [posixpath.normpath(r["file_path"].lstrip("/")) for r in results
                    if r["name"] == nm and r["action"] == "write_file" and r["file_path"]]
         try:
             post = find_skill(nm)
             _restore_snapshot(pre_dir, snap, Path(post["path"]) if post else None,
                               dir_pre_existed, written)
+            if linked is not None:  # fork: werkbank (WB-1834)
+                real, saved = linked
+                atomic_write_bytes(real, saved.read_bytes(), mode=saved.stat().st_mode & 0o7777)
         except Exception as exc:
             notes.append(f"ROLLBACK FAILED for '{nm}' ({exc})"
                          + (f"; snapshot preserved at '{snap}'" if snap is not None else ""))
@@ -264,6 +304,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
             return tool_error(snap_err, success=False)
         # Single-op path with the gate bypassed (the batch already cleared/staged it).
         results = []
+        written_names: set[str] = set()  # fork: werkbank (WB-1834)
         rollback_failed = False
         token = _smt._skill_gate_bypass.set(True)
         # fork: werkbank (WB-1541) — per-op git commits wait; ONE commit after success
@@ -274,14 +315,21 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         try:
             for i, op in enumerate(operations):
                 growth.last_op = i == len(operations) - 1  # fork: werkbank (WB-1834)
-                raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
-                                              task_id=task_id, session_id=session_id)
+                wrote = [False]
+                wrote_token = _op_wrote.set(wrote)
+                try:
+                    raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
+                                                  task_id=task_id, session_id=session_id)
+                finally:
+                    _op_wrote.reset(wrote_token)
+                    if wrote[0]:
+                        written_names.add(names[i])
                 try:
                     parsed = json.loads(raw)
                 except Exception:
                     parsed = {"success": False, "error": "unparseable op result"}
                 if not parsed.get("success"):
-                    note, rollback_failed = _rollback(snapshots, _smt._find_skill, results)
+                    note, rollback_failed = _rollback(snapshots, _smt._find_skill, results, written_names)
                     fail = {  # key order is wire-visible
                         "success": False,
                         "error": (f"operations[{i}] ({op['action']} on '{names[i]}') failed: "
@@ -301,7 +349,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                 results.append(entry)
             # fork: werkbank (WB-1834) — the call's end state decides, so [shorten, add] and [add, shorten] both pass
             if (too_long := growth.refusal()) is not None:
-                note, rollback_failed = _rollback(snapshots, _smt._find_skill, results)
+                note, rollback_failed = _rollback(snapshots, _smt._find_skill, results, written_names)
                 return json.dumps({"success": False, "error": f"{too_long} — batch aborted, {note}."}, ensure_ascii=False)
             if _git_pending:
                 _git_result = _skill_git.commit(list(_git_pending), session_id)
