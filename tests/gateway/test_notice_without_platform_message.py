@@ -24,18 +24,33 @@ pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile
 
 
 async def _chat(monkeypatch):
-    """A chat the board opened: a session, no platform message. ``turns`` = (text, event) of every turn."""
+    """A chat the board opened: a session, no platform message. ``turns`` = the event of every turn that got
+    as far as its transcript row; the real turn code writes it before the first model call. A gate in
+    ``before_row`` holds the next turn in its setup, ``no_row`` ends every turn there."""
     gw = await _gateway(monkeypatch)
     gw.sid = gw.runner.session_store.peek_session_id(gw.key)
     gw.pr = SimpleNamespace(completion_queue=queue.Queue())
-    gw.turns = []
+    gw.turns, gw.entered, gw.before_row, gw.no_row = [], [], None, False
     stand_in = gw.runner._handle_message_with_agent
 
     async def turn(event, source, quick_key, run_generation):
+        gw.entered.append(event)
+        if gw.before_row is not None:
+            await gw.before_row.wait()
+        if gw.no_row:
+            return "setup failed"
         gw.turns.append(event)
+        _write_row(gw, event)
         return await stand_in(event, source, quick_key, run_generation)
     monkeypatch.setattr(gw.runner, "_handle_message_with_agent", turn)
     return gw
+
+
+def _write_row(gw, event):
+    from gateway.notice_in_process import notice_row_metadata
+    if metadata := notice_row_metadata(event):
+        gw.authority.db.append_message(gw.runner.session_store.peek_session_id(gw.key), "user", event.text,
+                                       display_kind="internal_notification", display_metadata=metadata)
 
 
 def _delegation(gw, name, *, parent=None, key=None):
@@ -134,6 +149,7 @@ async def test_a_turn_over_before_anybody_looks_is_still_booked(monkeypatch):
 
     async def turn(event, *_args):
         turns.append(event)
+        _write_row(gw, event)
         return None
     monkeypatch.setattr(gw.runner, "_handle_message_with_agent", turn)
     evt = _delegation(gw, "sub-1")
@@ -398,40 +414,161 @@ async def test_a_dropped_result_is_not_sent_later(monkeypatch):
     assert gw.turns == [] and _row("sub-1")[0] == "dropped"
 
 
-# ── restart between the turn's start and the acknowledgement ────────────────────────────────
+# ── the ledger is acknowledged by the transcript row, not by the start ──────────────────────
+
+
+async def _hold_before_the_row(gw, *events):
+    """The turn holds the running slot, its transcript row is not written yet."""
+    gw.before_row = asyncio.Event()
+    tick = asyncio.create_task(_tick(gw, *events))
+    await async_wait_until(lambda: gw.entered, what="the turn to hold the slot")
+    await asyncio.sleep(0.3)
+    return tick
+
+
+async def _die(gw, monkeypatch, *tasks):
+    """The gateway dies here: nobody settles a claim any more, nothing in memory is left, no task goes on.
+    The next process finds the dead one's claims expired."""
+    settle = gw.runner._settle_durable_claim
+    monkeypatch.setattr(gw.runner, "_settle_durable_claim", lambda *_args: None)
+    deliveries = list(getattr(gw.runner, "_async_groups_starting", {}))
+    await gw.adapter.cancel_session_processing(gw.key)
+    for task in (*tasks, *deliveries):
+        task.cancel()
+    await asyncio.gather(*tasks, *deliveries, return_exceptions=True)
+    await async_wait_until(lambda: not gw.runner._is_session_running(gw.key), what="the dead turn to be gone")
+    monkeypatch.setattr(gw.runner, "_settle_durable_claim", settle)
+    gw.runner._completion_deliveries_delivered.clear()
+    gw.runner._completion_deliveries_inflight.clear()
+    gw.pr.completion_queue = queue.Queue()
+    gw.before_row = None
+    with ledger._DB_LOCK, ledger._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET delivery_claimed_at=0")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("persisted", [True, False])
-async def test_restart_before_the_acknowledgement(monkeypatch, persisted):
-    """*persisted*: the turn wrote its transcript row before the gateway died, so it is only booked. Without
-    the row it never got to run, so it runs now. Either way the result is seen once."""
-    from gateway.notice_in_process import notice_row_metadata
+async def test_a_crash_after_the_start_and_before_the_row_loses_nothing(monkeypatch):
     gw = await _chat(monkeypatch)
-    names, crashed, settle = ["sub-1", "sub-2"], [True], gw.runner._settle_durable_claim
-    monkeypatch.setattr(gw.runner, "_settle_durable_claim",  # the first process dies before the booking
-                        lambda *args: None if crashed[0] else settle(*args))
-    await _tick(gw, *(_delegation(gw, name) for name in names))
+    names = ["sub-1", "sub-2"]
+    tick = await _hold_before_the_row(gw, *(_delegation(gw, name) for name in names))
+    assert [_row(name) for name in names] == [("pending", 1)] * 2, "acknowledged before the row exists"
+    await _die(gw, monkeypatch, tick)
+    assert gw.turns == [] and [_row(name) for name in names] == [("pending", 1)] * 2
+    ledger.restore_undelivered_completions(gw.pr.completion_queue)
+    await _tick(gw)
     await _idle(gw, 1)
-    crashed[0] = False
-    if persisted:
-        gw.authority.db.append_message(gw.sid, "user", gw.turns[0].text, display_kind="internal_notification",
-                                       display_metadata=notice_row_metadata(gw.turns[0]))
-    assert [_row(name)[0] for name in names] == ["pending", "pending"]
-    # The next process: nothing remembered, the dead one's claims expired.
-    gw.runner._completion_deliveries_delivered.clear()
-    with ledger._DB_LOCK, ledger._transaction() as conn:
-        conn.execute("UPDATE async_delegations SET delivery_claimed_at=0")
-    second = []
+    assert len(gw.turns) == 1 and all(name in gw.turns[0].text for name in names)
+    await async_wait_until(lambda: [_row(name)[0] for name in names] == ["delivered"] * 2, what="the booking")
+
+
+@pytest.mark.asyncio
+async def test_a_completion_in_delivery_is_not_offered_a_second_time(monkeypatch):
+    """Not by a second copy, not by the orphan sweep once the claim lease ran out."""
+    gw = await _chat(monkeypatch)
+    names = ["sub-1", "sub-2"]
+    events = [_delegation(gw, name) for name in names]
+    tick = await _hold_before_the_row(gw, *events)
+    assert ledger.sweep_orphaned_completions(gw.pr.completion_queue, now=time.time() + 3600) == 0
+    await _tick(gw, *(dict(evt) for evt in events))  # the lane is taken: the copies wait, unclaimed
+    assert len(gw.entered) == 1 and [_row(name) for name in names] == [("pending", 1)] * 2
+    gw.before_row.set()
+    await tick
+    await _idle(gw, 1)
+    await async_wait_until(lambda: [_row(name) for name in names] == [("delivered", 1)] * 2, what="the booking")
+    await _tick(gw)  # the copies that waited
+    await asyncio.sleep(0.2)
+    assert len(gw.entered) == 1 and gw.pr.completion_queue.empty()
+    assert not ledger._held_copies
+
+
+@pytest.mark.asyncio
+async def test_a_setup_timeout_frees_the_completion_for_the_next_try(monkeypatch):
+    """The real setup guard ends the turn after it took the slot: the result is offered again."""
+    gw = await _chat(monkeypatch)
+    later = gw.runner._handle_message_with_agent
+    monkeypatch.setattr(gw.runner, "_handle_message_with_agent",
+                        type(gw.runner)._handle_message_with_agent.__get__(gw.runner))
+    monkeypatch.setenv("HERMES_AGENT_TIMEOUT", "0.5")
+    monkeypatch.setattr(gw.runner, "_hmwa_prepare_turn", lambda *_args, **_kw: asyncio.sleep(60))
+    evt = _delegation(gw, "sub-1")
+    await asyncio.wait_for(_tick(gw, evt), 10)
+    await async_wait_until(lambda: not gw.pr.completion_queue.empty(), what="the completion to come back")
+    assert _row("sub-1") == ("pending", 1)  # an attempt is spent: a setup that never works ends in ``dropped``
+    assert not gw.runner._completion_deliveries_inflight and not ledger._held_copies
+    monkeypatch.setattr(gw.runner, "_handle_message_with_agent", later)
+    await async_wait_until(lambda: gw.key not in gw.adapter._active_sessions, what="the failed turn to end")
+    await _tick(gw)
+    await _idle(gw, 1)
+    assert len(gw.turns) == 1 and _row("sub-1") == ("delivered", 2)
+
+
+@pytest.mark.asyncio
+async def test_turns_that_never_write_a_row_use_up_the_attempts(monkeypatch):
+    gw = await _chat(monkeypatch)
+    gw.no_row = True
+    for attempt in range(12):
+        await _tick(gw, *([] if attempt else [_delegation(gw, "sub-1")]))
+        await async_wait_until(lambda: gw.key not in gw.adapter._active_sessions, what="the turn to end")
+    assert len(gw.entered) == ledger._MAX_DELIVERY_ATTEMPTS and _row("sub-1")[0] == "dropped"
+
+
+@pytest.mark.asyncio
+async def test_a_process_result_is_delivered_with_its_row_and_not_before(monkeypatch):
+    gw = await _chat(monkeypatch)
+    gw.no_row = True
+    assert await _deliver_process(gw, _process(gw, "proc-1")) is False
+    await async_wait_until(lambda: gw.key not in gw.adapter._active_sessions, what="the turn to end")
+    gw.no_row, gw.before_row = False, asyncio.Event()
+    waiting = asyncio.create_task(_deliver_process(gw, _process(gw, "proc-1")))
+    await async_wait_until(lambda: len(gw.entered) == 2, what="the second turn")
+    await asyncio.sleep(0.3)
+    assert not waiting.done()
+    gw.before_row.set()
+    assert await asyncio.wait_for(waiting, 10) is True and len(gw.turns) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_row_in_the_session_the_turn_started_in_counts_after_new(monkeypatch):
+    """/new right after the row was written: the result ran, it is not dropped as undeliverable."""
+    gw = await _chat(monkeypatch)
 
     async def turn(event, *_args):
-        second.append(event)
+        _write_row(gw, event)
+        assert gw.runner.session_store.reset_session(gw.key).session_id != gw.sid
         return "ok"
     monkeypatch.setattr(gw.runner, "_handle_message_with_agent", turn)
+    await _tick(gw, _delegation(gw, "sub-1"))
+    await async_wait_until(lambda: _row("sub-1") == ("delivered", 1), what="the booking")
+
+
+def test_the_row_the_gateway_writes_itself_names_the_completion():
+    """A turn that fails before the agent persisted it: the gateway writes the user row."""
+    from gateway.notice_in_process import notice_row_metadata
+    from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
+    from gateway.session_events import IN_PROCESS_NOTICE_KEY
+    event = SimpleNamespace(message_id='["async_delegation","sub-1",""]', internal=True, text="text",
+                            metadata={IN_PROCESS_NOTICE_KEY: True})
+    prepared = SimpleNamespace(persist_user_message=None, message_text="text", persist_user_timestamp=None,
+                               persist_user_display_kind=None, persistence_owner=None)
+    row = GatewayTurnPersistenceMixin._hmwa_user_transcript_entry(event, prepared, 0.0)
+    assert row["display_metadata"]["notice_identities"] == notice_row_metadata(event)["notice_identities"]
+
+
+@pytest.mark.asyncio
+async def test_a_crash_after_the_row_only_books(monkeypatch):
+    """The turn wrote its row, the gateway died before the acknowledgement: booked, not run again."""
+    gw = await _chat(monkeypatch)
+    names, settle = ["sub-1", "sub-2"], gw.runner._settle_durable_claim
+    monkeypatch.setattr(gw.runner, "_settle_durable_claim", lambda *_args: None)
+    await _tick(gw, *(_delegation(gw, name) for name in names))
+    await _idle(gw, 1)
+    monkeypatch.setattr(gw.runner, "_settle_durable_claim", settle)
+    assert [_row(name)[0] for name in names] == ["pending", "pending"]
+    await _die(gw, monkeypatch)
     ledger.restore_undelivered_completions(gw.pr.completion_queue)
     await _tick(gw)
     await async_wait_until(lambda: [_row(name)[0] for name in names] == ["delivered"] * 2, what="the booking")
-    assert len(second) == (0 if persisted else 1)
+    assert len(gw.entered) == 1
 
 
 # ── a platform message is there: the old way, unchanged ─────────────────────────────────────

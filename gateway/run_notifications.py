@@ -74,8 +74,9 @@ _COMPLETION_INJECTION_RETRY_MAX_DELAY = 60
 # 2 s drain cadence instead of the watcher's check interval (#140899).
 _WATCH_INJECTION_RETRY_BASE_DELAY = 4.0
 # fork: werkbank-chat (WB-1844), see gateway/notice_in_process.py: how often waiting process completions look
-# at a busy in-process lane, and how long the async watcher itself waits for such a turn to start.
-_IN_PROCESS_LANE_RETRY_S, _IN_PROCESS_START_GRACE_S = 1.0, 5.0
+# at a busy in-process lane, and how long the async watcher itself waits for such a turn's transcript row
+# (and at most for an ordinary admission).
+_IN_PROCESS_LANE_RETRY_S, _IN_PROCESS_START_GRACE_S, _ADMISSION_LIMIT_S = 1.0, 5.0, 30.0
 
 
 def _refusal_retry_at(step: int) -> float:
@@ -1713,8 +1714,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """Deliver each route group as one turn; a refused or failed group goes back on the queue.
 
         fork (WB-1844): a chat without a platform message starts its turn in process. While its lane is
-        busy the group stays queued unclaimed, and a slow start goes on in its own task, so neither
-        holds up another chat."""
+        busy the group stays queued unclaimed. Once started it is in delivery until the turn's transcript
+        row is written, in its own task, so neither holds up another chat."""
         from gateway.notice_in_process import in_process_lane
         for group in groups.values():
             if any(evt.get("_watch_next_retry_at", 0) > time.monotonic() for evt in group):
@@ -1722,25 +1723,35 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     _pr.completion_queue.put(evt)
                 continue
             lane_free = await in_process_lane(self, group[0])
-            if lane_free is None:
-                await self._deliver_or_requeue_async_group(group, _pr)
-                continue
-            if not lane_free:
+            if lane_free is False:
                 for evt in group:
                     _pr.completion_queue.put(evt)
                 continue
-            task = self._retain_background_task(asyncio.create_task(self._deliver_or_requeue_async_group(group, _pr)))
-            starting = self.__dict__.setdefault("_async_groups_starting", {})
-            starting[task] = group
-            task.add_done_callback(self._async_group_started)
-            await asyncio.wait({task}, timeout=_IN_PROCESS_START_GRACE_S)
+            task = self._start_async_group(group, _pr)
+            # The FIFO admits in passing. The limit is for a group whose lane check failed and which starts
+            # in process after all: its delivery may then last as long as the turn's setup.
+            await asyncio.wait({task}, timeout=_ADMISSION_LIMIT_S if lane_free is None else _IN_PROCESS_START_GRACE_S)
+
+    def _start_async_group(self, group: list[dict], _pr) -> asyncio.Task:
+        """Deliver *group* in its own task. Until that ends the watcher counts it as in delivery, and the
+        orphan sweep leaves it alone even when its claims grow older than their lease."""
+        from tools.async_delegation import completion_copy_id, mark_copy_held
+        for evt in group:
+            mark_copy_held(completion_copy_id(evt))
+        task = self._retain_background_task(asyncio.create_task(self._deliver_or_requeue_async_group(group, _pr)))
+        self.__dict__.setdefault("_async_groups_starting", {})[task] = group
+        task.add_done_callback(self._async_group_started)
+        return task
 
     def _notices_still_starting(self) -> list[dict]:
         return [evt for group in self.__dict__.get("_async_groups_starting", {}).values() for evt in group]
 
     def _async_group_started(self, task: asyncio.Task) -> None:
-        """Its group is in a turn or back on the queue: a restart waiting for idle stops counting it here."""
+        """Its group is in a transcript or back on the queue: a restart waiting for idle stops counting it here."""
+        from tools.async_delegation import completion_copy_id, unmark_copy_held
         group = self.__dict__.get("_async_groups_starting", {}).pop(task, [])
+        for evt in group:
+            unmark_copy_held(completion_copy_id(evt))
         self._async_notices_in_delivery = [
             evt for evt in getattr(self, "_async_notices_in_delivery", ()) if not any(evt is done for done in group)]
 

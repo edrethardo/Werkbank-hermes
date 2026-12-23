@@ -11,8 +11,8 @@ it is (``notice_must_wait``: the async watcher's queue, the process completions'
 re-runs the ownership pre-flight and takes the FIFO as soon as a platform message is there.
 
 The authority holds no row for such a turn. Its transcript row names the completions it carried
-(``notice_row_metadata``), which is what a restart between the turn's start and the ledger's
-acknowledgement finds (``notice_in_transcript``).
+(``notice_row_metadata``) and is the acknowledgement: the ledger says ``delivered`` once that row exists, a
+turn that ends without it frees them again, and a restart in between finds it (``notice_in_transcript``).
 """
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ logger = logging.getLogger("gateway.run")
 
 IN_PROCESS_NOTICE_TYPES = frozenset({"async_delegation", "completion"})
 _ROW_KEY = "notice_identities"
+_ROW_POLL_S, _ROW_POLL_MAX_S = 0.1, 1.0  # how often a started turn's transcript row is looked for
 
 
 def notice_row_metadata(event: Any) -> dict:
@@ -96,9 +97,36 @@ def _lane_open(runner: Any, authority: Any, adapter: Any, route: str) -> bool:
             and runner._active_session_limit_message(route) is None)
 
 
+async def _row_written(
+    runner: Any, db: Any, route: str, session_id: str, identity: str, turn: Optional[asyncio.Task],
+) -> bool:
+    """Wait until the transcript holds the row of *identity*'s turn; False when *turn* (its task) ended
+    without one. Looks in the session the turn started in and in the one the route runs now: a compression
+    moves the turn, a /new after its row moves only the route."""
+    pause = _ROW_POLL_S
+    while True:
+        over = turn is None or turn.done()  # read before the look: a row written up to here is found by it
+        entry = runner.session_store.lookup_by_session_key(route)
+        for sid in dict.fromkeys((session_id, entry.session_id if entry is not None else session_id)):
+            if await asyncio.to_thread(notice_in_transcript, db, sid, identity):
+                return True
+        if over or turn is None:
+            return False
+        await asyncio.wait({turn}, timeout=pause)
+        pause = min(pause * 2, _ROW_POLL_MAX_S)
+
+
+class TurnEndedWithoutRow(RuntimeError):
+    """The in-process turn took the slot and ended before its transcript row was written (setup timeout,
+    turn lease, crash). Not a refusal: it spends a delivery attempt, so a turn that never works ends in
+    ``dropped`` instead of answering the chat with its error forever."""
+
+
 async def start_notice(runner: Any, authority: Any, adapter: Any, event: Any, evt: dict) -> None:
     """Run the completion the authority refused with ``MissingRouteEnvelope`` as an in-process turn; returns
-    once its turn holds the running slot, else raises ``RuntimeStoreError``.
+    once its transcript row is written. Until then the completion is in delivery: the caller keeps its claim,
+    and nothing says ``delivered`` that a crash could still lose. Raises ``RuntimeStoreError`` when the turn
+    never started (no attempt spent), ``TurnEndedWithoutRow`` when it ended before the row.
 
     Called with no await since that refusal, which checked the pinned session against the route, and with none
     before the start mark. The pin stays on the event, so the turn's own resolver checks it again."""
@@ -112,11 +140,17 @@ async def start_notice(runner: Any, authority: Any, adapter: Any, event: Any, ev
         raise RuntimeStoreError("permission_denied")
     if not _lane_open(runner, authority, adapter, route):
         raise RuntimeStoreError("session_busy")  # taken since ``notice_must_wait``; refunds the attempt
+    session_id = runner.session_store.peek_session_id(route)
     event.message_id = producer_identity(runner, evt)  # as the FIFO restores it; never a reply anchor
     event.metadata.update({"gateway_session_key": route, IN_PROCESS_NOTICE_KEY: True})
-    failure = await runner._start_in_process_turn(authority, adapter, event, route)
+    # The resolver offers acknowledged rows again when it cannot confirm the owner; these are not
+    # acknowledged yet, and a turn it ends that way comes back through ``TurnEndedWithoutRow``.
+    event.metadata.pop("gateway_completion_ids", None)
+    failure, turn = await runner._start_in_process_turn(authority, adapter, event, route)
     if failure is not None:
         raise RuntimeStoreError("session_busy", detail=failure)
-    event._admitted_before_drain = True  # receipted and never sent again, as ``admit_internal_event`` marks it
+    event._admitted_before_drain = True  # a drain that begins now lets the turn run, as for any admitted wake
     logger.info("Completion dispatched in process: session=%s type=%s, no platform message on this chat yet",
                 route, evt.get("type"))
+    if not await _row_written(runner, authority.db, route, session_id, event.message_id, turn):
+        raise TurnEndedWithoutRow(f"the in-process turn on {route} ended before its transcript row was written")

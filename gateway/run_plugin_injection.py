@@ -695,7 +695,7 @@ class GatewayPluginInjectionMixin:
         event.metadata["gateway_session_id"] = entry.session_id
         accepted.handing_over = True
         try:
-            failure = await self._start_in_process_turn(authority, adapter, event, session_key)
+            failure, _turn = await self._start_in_process_turn(authority, adapter, event, session_key)
         except BaseException:
             accepted.handing_over = taken_by_gateway(event)
             raise
@@ -717,13 +717,15 @@ class GatewayPluginInjectionMixin:
 
     async def _start_in_process_turn(  # fork: werkbank-chat (WB-1844)
         self, authority, adapter, event: MessageEvent, session_key: str,
-    ) -> Optional[str]:
+    ) -> tuple[Optional[str], Optional[asyncio.Task]]:
         """Start *event*'s turn beside the FIFO, which claims nothing on the route until the turn holds the
-        running slot. ``None`` once the gateway took it, else the reason it never will."""
+        running slot. ``None`` once the gateway took it, else the reason it never will; and the task that
+        runs the turn (None when it is already gone)."""
         authority.in_process_starts.add(session_key)
         try:
             await adapter.handle_message(event)
-            return await self._await_plugin_turn_start(adapter, event, session_key)
+            task = adapter._session_tasks.get(session_key)
+            return await self._await_plugin_turn_start(adapter, event, session_key), task
         finally:
             authority.in_process_starts.discard(session_key)
 
