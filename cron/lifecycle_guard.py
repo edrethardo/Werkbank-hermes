@@ -1202,6 +1202,8 @@ _DIRECTORY_CHANGERS = frozenset({"cd", "pushd", "popd"})
 _UNKNOWN_DIRECTORY_MARKERS = ("$", "`", "*", "?", "[")
 # Directories an executed relative script may be resolved against; more fails closed.
 _MAX_DIRECTORY_ANCHORS = 16
+# Part of every refusal below: an absolute path needs no working directory, so it can be scanned.
+_ABSOLUTE_PATH_HINT = "Call the script by its absolute path, without a `cd` before it"
 
 
 class _UnanchoredReference:
@@ -1277,7 +1279,7 @@ def _anchored_references(
         yield _UnanchoredReference(
             candidate,
             f"`{candidate}` runs after too many possible working directories "
-            f"(more than {_MAX_DIRECTORY_ANCHORS} `cd` targets)",
+            f"(more than {_MAX_DIRECTORY_ANCHORS} `cd` targets). {_ABSOLUTE_PATH_HINT}",
         )
         return
     resolved = [p for anchor in anchors for p in _resolved_or_nothing(candidate, anchor)]
@@ -1286,7 +1288,7 @@ def _anchored_references(
         yield _UnanchoredReference(
             candidate,
             f"`{candidate}` runs after a `cd` to a directory the guard cannot determine and "
-            "exists in none of the known directories",
+            f"exists in none of the known directories. {_ABSOLUTE_PATH_HINT}",
         )
 
 
