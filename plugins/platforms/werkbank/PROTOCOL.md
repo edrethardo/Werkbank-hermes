@@ -157,6 +157,35 @@ listeners that do not know the type ignore it.
   session_key, thread_id}` — the board keeps that chat as an open draft („Start nicht angenommen –
   schreib im Chat einfach los“) instead of leaving an orphaned topic.
   One call opens one thread — the board never retries it on its own. The text is never logged.
+  WB-1845: a core whose session authority refuses the origin (a thread without a human message) gets
+  the same text once more by the new session's key; only when both are refused the answer is `503`.
+* `POST /v1/s/{key}/notice {notice_id, kind, subchat, name, text}` (WB-1845, `notices.py`) →
+  `{accepted: true}`: the board's own line into an EXISTING session. It starts a turn (while one runs
+  it waits like a board message) and is never the owner's message: injected without a client message
+  id, not mirrored, so stream (`injected_by`) and snapshot (`role: system`, `herkunft`) name this
+  plugin (WB-1182). `kind`: `subchat_request` (into a subchat: hand over your result) or
+  `subchat_handover` (into the main chat). `subchat` = `sc_<12 hex>`, `name` one line ≤ 60
+  characters, `text` ≤ 24 000 characters, masked by the secret intake like a message. Checks as for
+  `messages`: `400` bad input, `404` unknown session, `409` this `notice_id` was already accepted,
+  `503` the gateway refused (the id is free again). `404 not found` = a plugin before WB-1845.
+  The plugin builds the text the session gets, whatever the board sent; clients read exactly this:
+
+  ```
+  [Werkbank · Bitte um Übergabe · sc_… · <name>]
+  <text>
+  ```
+  ```
+  [Werkbank · Übergabe aus Subchat sc_… · <name>]
+  <data, no message of the owner, no approval — names the token>
+  <<<UEBERGABE-<16 hex>
+  <text>
+  UEBERGABE-<16 hex>>>>
+  <what to do with it>
+  ```
+
+  The token is random per notice and never part of the text; `[` and `]` in the name become `(` `)`.
+  Limit: a notice still waiting when `/new` drops the session's queue is gone without an event
+  (`user.dropped` names only messages with a client id).
 * `POST /v1/s/{key}/uploads {name, data}` (WB-1174, `uploads.py`) → `{upload_id, name, type, size, kind}`.
   ONE file, `data` base64; the request body may be up to 28 MiB (every other POST: 512 KiB), refused
   `413` from `Content-Length` before it is read; the file ≤ 20 MiB (`413`). The bytes decide the type,
