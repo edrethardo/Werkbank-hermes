@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import queue
+import threading
 import time
 from types import SimpleNamespace
 
@@ -49,8 +50,9 @@ async def _chat(monkeypatch):
 def _write_row(gw, event):
     from gateway.notice_in_process import notice_row_metadata
     if metadata := notice_row_metadata(event):
-        gw.authority.db.append_message(gw.runner.session_store.peek_session_id(gw.key), "user", event.text,
-                                       display_kind="internal_notification", display_metadata=metadata)
+        session_id = gw.runner.session_store.peek_session_id(event.metadata["gateway_session_key"])
+        gw.authority.db.append_message(session_id, "user", event.text, display_kind="internal_notification",
+                                       display_metadata=metadata)
 
 
 def _delegation(gw, name, *, parent=None, key=None):
@@ -297,6 +299,56 @@ async def test_a_slow_start_does_not_hold_up_the_watcher(monkeypatch):
     await _idle(gw, 1)
     await async_wait_until(lambda: _row("sub-1") == ("delivered", 1), what="the acknowledgement")
     assert gw.runner._notices_still_starting() == []
+
+
+@pytest.mark.asyncio
+async def test_slow_starts_in_several_chats_share_one_wait(monkeypatch):
+    from gateway import run_notifications
+    monkeypatch.setattr(run_notifications, "_IN_PROCESS_START_GRACE_S", 1.0)
+    gw = await _chat(monkeypatch)
+    release, in_setup, admit_event = asyncio.Event(), [], gw.runner._hm_admit_event
+
+    async def slow_setup(event):
+        in_setup.append(event)
+        await release.wait()
+        return await admit_event(event)
+    monkeypatch.setattr(gw.runner, "_hm_admit_event", slow_setup)
+    events = [_delegation(gw, "sub-1")]
+    for chat in ("43", "44", "45"):
+        entry = gw.runner.session_store.get_or_create_session(
+            gw.adapter.build_source(chat_id=chat, chat_type="dm", user_id="42"))
+        events.append(_delegation(gw, f"sub-{chat}", parent=entry.session_id, key=entry.session_key))
+    started = time.monotonic()
+    await _tick(gw, *events)
+    assert time.monotonic() - started < 2.5, "one wait for all of them, not one for each"
+    assert len(in_setup) == 4 and gw.runner._notices_still_starting() == events
+    release.set()
+    await async_wait_until(lambda: not gw.runner._notices_still_starting(), timeout=15, what="the four turns")
+    assert [_row(evt["delegation_id"]) for evt in events] == [("delivered", 1)] * 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("human", [False, True], ids=["no platform message", "platform message"])
+async def test_the_transcript_is_never_searched_on_the_event_loop(monkeypatch, human):
+    """A long transcript would stop every chat for as long as the search takes."""
+    from gateway import notice_in_process
+    gw = await _chat(monkeypatch)
+    if human:
+        await gw.human("Mensch")
+        await _idle(gw, 1)
+    search, loop_thread, threads = notice_in_process.notice_in_transcript, threading.get_ident(), []
+
+    def searched(*args):
+        threads.append(threading.get_ident())
+        return search(*args)
+    monkeypatch.setattr(notice_in_process, "notice_in_transcript", searched)
+    await _tick(gw, _delegation(gw, "sub-1"))
+    await async_wait_until(lambda: _row("sub-1") == ("delivered", 1), what="the subagent's result")
+    await _idle(gw, 1 + human)
+    assert threads and loop_thread not in threads
+    threads.clear()
+    assert await _deliver_process(gw, _process(gw, "proc-1")) is True
+    assert threads and loop_thread not in threads
 
 
 @pytest.mark.asyncio

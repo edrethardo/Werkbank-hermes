@@ -39,10 +39,27 @@ def completion_admission(runner, event):
         descriptor = row['payload'].get('local_automation_v1') or row['payload'].get('native_text_v1', {}).get('automation', {})
         if identity in descriptor.get('identities', [descriptor.get('identity')]):
             return row
-    from gateway.notice_in_process import IN_PROCESS_NOTICE_TYPES, notice_in_transcript  # fork: WB-1844
-    if event.get('type') in IN_PROCESS_NOTICE_TYPES and notice_in_transcript(authority.db, entry.session_id, identity):
-        return {'status': 'terminal', 'outcome': 'in_process'}  # it ran beside the FIFO: no row of its own
     return None
+
+
+async def completion_admitted(runner, event):  # fork: werkbank-chat (WB-1844)
+    """``completion_admission``, or the row of a turn that ran beside the FIFO (``notice_in_process``) and
+    has no admission. The transcript is searched in a thread: it may be long, and this is asked for every
+    completion of every chat."""
+    if completion_admission(runner, event) is not None:
+        return True
+    from gateway import notice_in_process
+    from gateway.session_authorities import active_authority
+    from gateway.session_detached import route_entry
+    authority = active_authority(runner)
+    if authority is None or event.get('type') not in notice_in_process.IN_PROCESS_NOTICE_TYPES:
+        return False
+    entry = route_entry(authority, str(event.get('session_key') or ''))
+    if entry is None:
+        return False
+    import asyncio
+    return await asyncio.to_thread(
+        notice_in_process.notice_in_transcript, authority.db, entry.session_id, producer_identity(runner, event))
 
 
 async def deliver_heartbeat(runner, event):

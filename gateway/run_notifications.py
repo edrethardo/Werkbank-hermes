@@ -74,8 +74,8 @@ _COMPLETION_INJECTION_RETRY_MAX_DELAY = 60
 # 2 s drain cadence instead of the watcher's check interval (#140899).
 _WATCH_INJECTION_RETRY_BASE_DELAY = 4.0
 # fork: werkbank-chat (WB-1844), see gateway/notice_in_process.py: how often waiting process completions look
-# at a busy in-process lane, and how long the async watcher itself waits for such a turn's transcript row
-# (and at most for an ordinary admission).
+# at a busy in-process lane, how long one pass of the async watcher waits for the transcript rows of all
+# turns it started, and at most for an ordinary admission.
 _IN_PROCESS_LANE_RETRY_S, _IN_PROCESS_START_GRACE_S, _ADMISSION_LIMIT_S = 1.0, 5.0, 30.0
 
 
@@ -1291,8 +1291,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if not claim.proceed:
                 return claim.early_result
             if getattr(self, 'session_authority', None) is not None:
-                from gateway.session_automation import completion_admission
-                if completion_admission(self, evt) is not None:
+                from gateway.session_automation import completion_admitted
+                if await completion_admitted(self, evt):
                     accepted = True  # Lost ACK: finish durable claims, never infer again.
                     return True
             if identity is not None:
@@ -1402,8 +1402,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if not entries:
                 return
             if getattr(self, 'session_authority', None) is not None:
-                from gateway.session_automation import completion_admission, producer_identity
-                entries_to_deliver = [item for item in entries if completion_admission(self, item[1]) is None]
+                from gateway.session_automation import completion_admitted, producer_identity
+                entries_to_deliver = [item for item in entries if not await completion_admitted(self, item[1])]
                 if not entries_to_deliver:
                     delivered = True
                     return
@@ -1566,8 +1566,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if not synth_text:
                 continue
             if getattr(self, 'session_authority', None) is not None:
-                from gateway.session_automation import completion_admission
-                if completion_admission(self, evt) is not None:
+                from gateway.session_automation import completion_admitted
+                if await completion_admitted(self, evt):
                     acknowledged = await self._deliver_completion_notification(synth_text, evt) is True or acknowledged
                     continue
             parent = str(evt.get("parent_session_id") or "")
@@ -1715,8 +1715,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
         fork (WB-1844): a chat without a platform message starts its turn in process. While its lane is
         busy the group stays queued unclaimed. Once started it is in delivery until the turn's transcript
-        row is written, in its own task, so neither holds up another chat."""
+        row is written, in its own task, so neither holds up another chat: one pass waits for all its
+        starts together, not for each of them."""
         from gateway.notice_in_process import in_process_lane
+        starts: set[asyncio.Task] = set()
         for group in groups.values():
             if any(evt.get("_watch_next_retry_at", 0) > time.monotonic() for evt in group):
                 for evt in group:
@@ -1728,9 +1730,14 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     _pr.completion_queue.put(evt)
                 continue
             task = self._start_async_group(group, _pr)
+            if lane_free:
+                starts.add(task)
+                continue
             # The FIFO admits in passing. The limit is for a group whose lane check failed and which starts
             # in process after all: its delivery may then last as long as the turn's setup.
-            await asyncio.wait({task}, timeout=_ADMISSION_LIMIT_S if lane_free is None else _IN_PROCESS_START_GRACE_S)
+            await asyncio.wait({task}, timeout=_ADMISSION_LIMIT_S)
+        if starts:
+            await asyncio.wait(starts, timeout=_IN_PROCESS_START_GRACE_S)
 
     def _start_async_group(self, group: list[dict], _pr) -> asyncio.Task:
         """Deliver *group* in its own task. Until that ends the watcher counts it as in delivery, and the
@@ -2002,11 +2009,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                         continue
                     if (getattr(self, 'session_authority', None) is not None
                             and self._completion_delivery_identity(completion_evt) is not None):
-                        from gateway.session_automation import completion_admission
+                        from gateway.session_automation import completion_admitted
                         try:
                             # The owning profile's authority, as on the delivery path.
                             async with self._completion_event_scope(completion_evt):
-                                committed = completion_admission(self, completion_evt) is not None
+                                committed = await completion_admitted(self, completion_evt)
                         except Exception:
                             # Failing open sends the notice; a dead watcher would send nothing.
                             logger.debug("Process watcher: admission recheck failed for %s", session_id,
