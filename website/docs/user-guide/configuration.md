@@ -932,6 +932,21 @@ skills:
 
 When on, skill writes are staged under `~/.hermes/pending/skills/` and reviewed with `/skills pending`, `/skills diff <id>`, `/skills approve <id>`, `/skills reject <id>` — from the CLI or any messaging platform. Toggle at runtime with `/skills approval on|off`. Memory has the same gate (`memory.write_approval`, below). Neither gate covers direct edits by the generic file tools or the terminal. Full walkthrough: [Gating agent skill writes](./features/skills.md#gating-agent-skill-writes-skillswrite_approval).
 
+### Growth limit for skills
+
+Skills tend to grow: every lesson is appended, and a `SKILL.md` is loaded whole, so its length is paid for in every session that uses it. `skills.growth_limit_chars` stops the growth without freezing large skills:
+
+```yaml
+skills:
+  growth_limit_chars: 0   # characters; 0 = off (default), e.g. 40000
+```
+
+With a limit set, a `skill_manage` call is refused and rolled back completely if it would leave a `SKILL.md` longer than the limit **and** longer than it was before the call. Shorter or equal always passes, however long the file is; a new skill over the limit is refused. What counts is the whole call, not each operation: an `operations` array that shortens one rule and adds another passes as long as the file does not end up longer. The error names today's length, the limit, the growth and this way out.
+
+The limit covers every `skill_manage` write to a `SKILL.md`, including the background self-improvement review and staged writes when you approve them. It does not cover supporting files (`references/`, `templates/`, `scripts/`, `assets/`), your own edits in the dashboard, the generic file tools or the terminal. The hard cap of 100,000 characters per file stays in place and is checked on every operation.
+
+The value must be a whole number. Text, `null`, `true`, a negative number or a fraction (YAML reads `40.000` as 40.0) turns the limit off and logs a warning.
+
 ## Memory Configuration
 
 ```yaml

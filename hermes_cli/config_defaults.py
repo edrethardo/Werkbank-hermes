@@ -1462,6 +1462,10 @@ DEFAULT_CONFIG = {
         # review fork. true = ALWAYS stage (SKILL.md too large for an inline prompt): /skills
         # pending, /skills diff <id>, /skills approve|reject <id>.
         "write_approval": False,
+        # fork: werkbank (WB-1834) — growth limit in characters: refuse (and roll back) a skill_manage
+        # call that would leave a SKILL.md longer than this AND longer than before the call. Shorter or
+        # equal always passes; supporting files are not limited. 0 = off.
+        "growth_limit_chars": 0,
         # Audit ledger: every skill mutation appends to ~/.hermes/skills/.curator_ledger.jsonl with
         # before/after hashes (blobs under ~/.hermes/.curator_backups/blobs/); powers `hermes
         # curator ledger` / `rollback <entry-id>`. Never a gate — failures can't block.
