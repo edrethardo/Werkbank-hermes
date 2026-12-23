@@ -117,16 +117,17 @@ async def _row_written(
 
 
 class TurnEndedWithoutRow(RuntimeError):
-    """The in-process turn took the slot and ended before its transcript row was written (setup timeout,
-    turn lease, crash). Not a refusal: it spends a delivery attempt, so a turn that never works ends in
-    ``dropped`` instead of answering the chat with its error forever."""
+    """The in-process turn ended before its transcript row was written (setup timeout, turn lease, crash) or
+    its start failed with nobody else on the lane. Not a refusal: it spends a delivery attempt, so a turn
+    that never works ends in ``dropped`` instead of answering the chat with its error forever."""
 
 
 async def start_notice(runner: Any, authority: Any, adapter: Any, event: Any, evt: dict) -> None:
     """Run the completion the authority refused with ``MissingRouteEnvelope`` as an in-process turn; returns
     once its transcript row is written. Until then the completion is in delivery: the caller keeps its claim,
     and nothing says ``delivered`` that a crash could still lose. Raises ``RuntimeStoreError`` when the turn
-    never started (no attempt spent), ``TurnEndedWithoutRow`` when it ended before the row.
+    was refused or found the lane taken (no attempt spent), ``TurnEndedWithoutRow`` when its start failed or
+    it ended before the row.
 
     Called with no await since that refusal, which checked the pinned session against the route, and with none
     before the start mark. The pin stays on the event, so the turn's own resolver checks it again."""
@@ -148,7 +149,11 @@ async def start_notice(runner: Any, authority: Any, adapter: Any, event: Any, ev
     event.metadata.pop("gateway_completion_ids", None)
     failure, turn = await runner._start_in_process_turn(authority, adapter, event, route)
     if failure is not None:
-        raise RuntimeStoreError("session_busy", detail=failure)
+        # ``start_timeout`` held the chat for the whole limit, whoever runs there now. ``not_started`` is a
+        # busy chat only while somebody else holds the lane (a message that came in, the session cap).
+        if failure == "not_started" and not _lane_open(runner, authority, adapter, route):
+            raise RuntimeStoreError("session_busy", detail=failure)
+        raise TurnEndedWithoutRow(f"the in-process turn on {route} did not start: {failure}")
     event._admitted_before_drain = True  # a drain that begins now lets the turn run, as for any admitted wake
     logger.info("Completion dispatched in process: session=%s type=%s, no platform message on this chat yet",
                 route, evt.get("type"))

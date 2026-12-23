@@ -355,14 +355,15 @@ async def test_the_transcript_is_never_searched_on_the_event_loop(monkeypatch, h
 async def test_a_start_that_never_took_the_slot_is_offered_again(monkeypatch):
     gw = await _chat(monkeypatch)
     gw.adapter.set_message_handler(lambda _event: asyncio.sleep(0))  # ends without a turn
-    for _ in range(10):
-        await _tick(gw, *([] if _ else [_delegation(gw, "sub-1")]))
+    for attempt in range(3):
+        await _tick(gw, *([] if attempt else [_delegation(gw, "sub-1")]))
         await async_wait_until(lambda: gw.key not in gw.adapter._active_sessions, what="the start to end")
-    assert _row("sub-1") == ("pending", 0) and not gw.authority.in_process_starts
+    # Nobody else held the lane: the start itself failed, and that is no busy chat.
+    assert _row("sub-1") == ("pending", 3) and not gw.authority.in_process_starts
     gw.adapter.set_message_handler(gw.runner._handle_message)
     await _tick(gw)
     await _idle(gw, 1)
-    assert _row("sub-1") == ("delivered", 1)
+    assert _row("sub-1") == ("delivered", 4)
 
 
 # ── never into another session, never without permission ────────────────────────────────────
@@ -562,6 +563,152 @@ async def test_turns_that_never_write_a_row_use_up_the_attempts(monkeypatch):
         await _tick(gw, *([] if attempt else [_delegation(gw, "sub-1")]))
         await async_wait_until(lambda: gw.key not in gw.adapter._active_sessions, what="the turn to end")
     assert len(gw.entered) == ledger._MAX_DELIVERY_ATTEMPTS and _row("sub-1")[0] == "dropped"
+
+
+def _failed_task(gw, index, name="batch-1"):
+    """The early notice of one failed task while its batch still runs: the ledger holds no row for it."""
+    return {"type": "async_delegation", "task_failure_notice": True, "is_batch": True, "n_tasks": 3,
+            "session_key": gw.key, "parent_session_id": gw.sid, "delegation_id": name, "status": "error",
+            "results": [{"task_index": index, "status": "error", "error": f"boom-{index}"}],
+            "dispatched_at": time.time()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["one notice", "two notices", "completion older than the ledger"])
+async def test_an_event_without_a_ledger_row_stops_starting_turns_too(monkeypatch, caplog, kind):
+    gw = await _chat(monkeypatch)
+    gw.no_row = True
+    events = [_failed_task(gw, 0), *([_failed_task(gw, 1)] if kind == "two notices" else [])]
+    if kind == "completion older than the ledger":
+        events = [{"type": "async_delegation", "session_key": gw.key, "parent_session_id": gw.sid,
+                   "delegation_id": "old-1", "goal": "old", "summary": "old", "status": "completed"}]
+    with caplog.at_level(logging.WARNING, logger="gateway.run"):
+        for attempt in range(12):
+            await _tick(gw, *([] if attempt else events))
+            await async_wait_until(lambda: gw.key not in gw.adapter._active_sessions, what="the turn to end")
+    assert len(gw.entered) == ledger._MAX_DELIVERY_ATTEMPTS and gw.pr.completion_queue.empty()
+    assert caplog.text.count("ended without a transcript row; giving it up") == len(events)
+    assert not ledger._held_copies and not gw.runner._completion_deliveries_inflight
+
+
+@pytest.mark.asyncio
+async def test_a_failed_task_notice_survives_a_few_turns_without_a_row(monkeypatch):
+    gw = await _chat(monkeypatch)
+    gw.no_row = True
+    for attempt in range(3):
+        await _tick(gw, *([] if attempt else [_failed_task(gw, 0)]))
+        await async_wait_until(lambda: gw.key not in gw.adapter._active_sessions, what="the turn to end")
+    gw.no_row = False
+    await _tick(gw)
+    await _idle(gw, 1)
+    assert "boom-0" in gw.turns[0].text and gw.pr.completion_queue.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["result", "notice"])
+async def test_starts_that_hang_until_the_limit_use_up_the_attempts(monkeypatch, kind):
+    from gateway import run_plugin_injection
+    monkeypatch.setattr(run_plugin_injection, "_START_LIMIT_S", 0.1)
+    gw = await _chat(monkeypatch)
+    hung = []
+
+    async def hung_setup(event):
+        hung.append(event)
+        await asyncio.sleep(60)
+    monkeypatch.setattr(gw.runner, "_hm_admit_event", hung_setup)
+    evt = _delegation(gw, "sub-1") if kind == "result" else _failed_task(gw, 0)
+    for attempt in range(12):
+        await _tick(gw, *([] if attempt else [evt]))
+        await async_wait_until(lambda: gw.key not in gw.adapter._active_sessions, what="the start to end")
+    assert len(hung) == ledger._MAX_DELIVERY_ATTEMPTS and gw.pr.completion_queue.empty()
+    assert kind == "notice" or _row("sub-1") == ("dropped", ledger._MAX_DELIVERY_ATTEMPTS)
+
+
+@pytest.mark.asyncio
+async def test_a_process_whose_start_hangs_spends_an_attempt_even_when_the_lane_is_taken_again(monkeypatch):
+    """Back into the open batch only when another turn was the reason: else it would retry without end."""
+    from gateway import notice_in_process, run_plugin_injection
+    monkeypatch.setattr(run_plugin_injection, "_START_LIMIT_S", 0.1)
+    gw = await _chat(monkeypatch)
+    monkeypatch.setattr(gw.runner, "_hm_admit_event", lambda _event: asyncio.sleep(60))
+    calls = []
+
+    async def taken_after_the_first_look(_runner, _evt):
+        calls.append(1)
+        return len(calls) == 1
+    monkeypatch.setattr(notice_in_process, "in_process_lane", taken_after_the_first_look)
+    assert await asyncio.wait_for(_deliver_process(gw, _process(gw, "proc-1")), 10) is False
+
+
+@pytest.mark.asyncio
+async def test_a_lane_taken_at_the_start_is_refunded(monkeypatch):
+    """Free at the watcher's look, taken when the turn is about to start: busy costs no attempt."""
+    from gateway import notice_in_process
+    gw = await _chat(monkeypatch)
+    lane_open, looks = notice_in_process._lane_open, []
+
+    def taken_at_the_start(*args):
+        looks.append(1)
+        return lane_open(*args) if len(looks) % 2 else False
+    monkeypatch.setattr(notice_in_process, "_lane_open", taken_at_the_start)
+    for attempt in range(10):
+        await _tick(gw, *([] if attempt else [_delegation(gw, "sub-1")]))
+    assert _row("sub-1") == ("pending", 0) and gw.entered == [] and len(looks) == 20
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_lost_the_last_free_session_is_refunded(monkeypatch):
+    gw = await _chat(monkeypatch)
+
+    async def session_cap_reached(_event):
+        monkeypatch.setattr(gw.runner, "_active_session_limit_message", lambda _route: "full")
+    gw.adapter.set_message_handler(session_cap_reached)
+    await _tick(gw, _delegation(gw, "sub-1"))
+    assert _row("sub-1") == ("pending", 0) and gw.entered == [] and gw.pr.completion_queue.qsize() == 1
+
+
+# ── one delivery at a time per chat ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_pass", [False, True], ids=["next pass", "same pass"])
+async def test_a_later_group_waits_for_the_delivery_of_its_chat_and_no_other(monkeypatch, same_pass):
+    """An admission that hangs longer than a pass waits for it: a later result of the same chat must not
+    overtake it, another chat goes on."""
+    from gateway import run_notifications
+    monkeypatch.setattr(run_notifications, "_ADMISSION_LIMIT_S", 0.1)
+    gw = await _chat(monkeypatch)
+    await gw.human("Mensch")
+    await _idle(gw, 1)
+    release, admit, order = asyncio.Event(), gw.authority.admit_automation, []
+
+    async def slow_admission(adapter, event, identity, **kwargs):
+        order.append(json.loads(identity)[1])
+        if order[-1] == "sub-1":
+            await release.wait()
+        return await admit(adapter, event, identity, **kwargs)
+    monkeypatch.setattr(gw.authority, "admit_automation", slow_admission)
+    other = gw.runner.session_store.get_or_create_session(
+        gw.adapter.build_source(chat_id="43", chat_type="dm", user_id="42"))
+    first = _delegation(gw, "sub-1")
+    # Another group of the same chat: a notice never shares a turn with a final result.
+    later = [_failed_task(gw, 0), _delegation(gw, "sub-43", parent=other.session_id, key=other.session_key)]
+    if same_pass:
+        await _tick(gw, first, *later)
+    else:
+        await _tick(gw, first)
+        await _tick(gw, *later)
+    await async_wait_until(lambda: _row("sub-43") == ("delivered", 1), what="the other chat's result")
+    assert order == ["sub-1", "sub-43"] and list(gw.pr.completion_queue.queue) == [later[0]]
+    release.set()
+    await async_wait_until(lambda: _row("sub-1") == ("delivered", 1), what="the first result")
+    await async_wait_until(lambda: not gw.runner._notices_still_starting(), what="the deliveries to end")
+    await _tick(gw)
+    await async_wait_until(lambda: len(gw.turns) == 4, timeout=15, what="the notice's turn")
+    assert order == ["sub-1", "sub-43", "batch-1"] and gw.pr.completion_queue.empty()
+
+
+# ── what an acknowledgement needs ───────────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
