@@ -465,17 +465,19 @@ def _message_ref(event: Any) -> Optional[str]:
 
 
 _TAKEN_KEY = "hermes_plugin_taken"  # fork: werkbank-chat (WB-1801)
+IN_PROCESS_NOTICE_KEY = "hermes_in_process_notice"  # fork: WB-1844 — a completion notice_in_process.py started
 # (session key, client_message_id) of plugin messages announced ``eingereiht`` before the gateway took them
 _waiting_ids: Dict[tuple, None] = {}  # fork: werkbank-chat (WB-1801)
 _WAITING_IDS_CAP = 2048  # fork: werkbank-chat
 
 
 def _mark_taken(*events: Any) -> None:  # fork: werkbank-chat (WB-1801)
-    """The gateway took a plugin-injected message (a turn, a steer or a queue holds it). In the metadata,
-    which a rewritten copy of the event shares; set with or without a listener."""
+    """The gateway took a plugin-injected message or an in-process completion (a turn, a steer or a queue
+    holds it). In the metadata, which a rewritten copy of the event shares; set with or without a listener."""
     for event in events:
         meta = getattr(event, "metadata", None)
-        if isinstance(meta, dict) and meta.get("hermes_plugin_injection") is True:
+        if isinstance(meta, dict) and (meta.get("hermes_plugin_injection") is True
+                                       or meta.get(IN_PROCESS_NOTICE_KEY) is True):
             meta[_TAKEN_KEY] = True
 
 

@@ -32,6 +32,7 @@ from gateway.response_filters import (
 )
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
 from gateway.run_plugin_injection import client_message_metadata  # fork: werkbank-chat
+from gateway.notice_in_process import notice_row_metadata  # fork: werkbank-chat (WB-1844)
 from agent import folded_messages as _folded  # fork: werkbank-chat
 from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note,
@@ -231,7 +232,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 persist_user_display_metadata={
                     "gateway_input_owner": prepared.persistence_owner, **persisted_user_metadata_for_event(event),
                     **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event),
-                    **client_message_metadata(event)},  # fork: werkbank-chat
+                    **client_message_metadata(event), **notice_row_metadata(event)},  # fork: werkbank-chat
                 message_type=event.message_type,
                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
             )
@@ -1777,7 +1778,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     reply_expected=next_reply_expected, persist_user_display_metadata={
                         **display_metadata_for_event(pending_event),
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
-                        **client_message_metadata(pending_event),  # fork: werkbank-chat
+                        **client_message_metadata(pending_event), **notice_row_metadata(pending_event),  # fork: werkbank-chat
                         # fork: werkbank-chat — a leftover steer names the messages it holds (WB-1175)
                         **_folded.metadata(getattr(pending_event, "text", None) if pending_event is not None
                                           else next_message)} or None,
