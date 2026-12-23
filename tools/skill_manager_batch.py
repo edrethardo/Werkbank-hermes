@@ -253,7 +253,8 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
     # Every target's lock is held from the snapshot through commit or rollback; the per-op
     # skill_manage() calls re-enter them. Without the outer fence a concurrent writer landing
     # between the snapshot and a rollback would be silently reverted.
-    with _smt._skill_mutation_locks(names):
+    from tools import skill_growth as _skill_growth  # fork: werkbank (WB-1834)
+    with _smt._skill_mutation_locks(names), _skill_growth.skill_manage_call() as growth:
         snap_root = Path(tempfile.mkdtemp(prefix="skill_batch_"))
         create_targets = {names[i]: _smt._resolve_skill_dir(names[i], op.get("category"))
                           for i, op in enumerate(operations) if op.get("action") == "create"}
@@ -272,6 +273,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         _git_result = None
         try:
             for i, op in enumerate(operations):
+                growth.last_op = i == len(operations) - 1  # fork: werkbank (WB-1834)
                 raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
                                               task_id=task_id, session_id=session_id)
                 try:
@@ -297,6 +299,10 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                 # compact success row otherwise hides them and the model never sees a finding.
                 entry.update({k: parsed[k] for k in _ADVISORY_KEYS if parsed.get(k) is not None})
                 results.append(entry)
+            # fork: werkbank (WB-1834) — the call's end state decides, so [shorten, add] and [add, shorten] both pass
+            if (too_long := growth.refusal()) is not None:
+                note, rollback_failed = _rollback(snapshots, _smt._find_skill, results)
+                return json.dumps({"success": False, "error": f"{too_long} — batch aborted, {note}."}, ensure_ascii=False)
             if _git_pending:
                 _git_result = _skill_git.commit(list(_git_pending), session_id)
         finally:

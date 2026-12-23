@@ -641,7 +641,8 @@ writes and returns its findings in the tool result. Three rules exist specifical
 `incident-log-shape` (a body dense in PR/issue numbers), `references-sprawl` (more
 than 60 reference files), and `oversized-body` (a `SKILL.md` body past ~24k chars — `skill_view`
 loads the whole file and it stays in context for the rest of the session). They warn; they never
-block a write.
+block a write. To make long skills stop growing, set
+[`skills.growth_limit_chars`](../configuration.md#growth-limit-for-skills) (off by default).
 
 ### Actions
 

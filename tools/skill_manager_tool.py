@@ -37,6 +37,7 @@ from tools.skill_manager_scan import (
     _background_origin, _introduced_findings, _replaying_background_write, _scan_baseline)
 from tools.skills_guard import scan_skill, should_allow_install, format_scan_report
 from tools.skills_tool import _skills_dir
+from tools import skill_growth  # fork: werkbank (WB-1834)
 
 logger = logging.getLogger(__name__)
 
@@ -412,6 +413,8 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
             return read_guard
         original = target.read_text(encoding="utf-8-sig")
     if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
+        return _err(err)
+    if err := skill_growth.refuse_write(name, skill_dir, target, label, original, content):  # fork: werkbank (WB-1834)
         return _err(err)
     scope, baseline, scan_error = _scan_baseline(skill_dir, target)
     if scan_error:
@@ -817,7 +820,7 @@ def skill_manage(
     # A mutation is read-modify-write even when its action eventually delegates
     # to a helper: guards, ledger capture, patch matching, validation, rollback,
     # and the atomic replacement all belong to the same ownership window.
-    with _skill_mutation_lock(name):
+    with _skill_mutation_lock(name), skill_growth.skill_manage_call():  # fork: werkbank (WB-1834)
         # Ledger pre-capture: telemetry, not a gate — failures must NEVER block the mutation. delete
         # destroys the whole package (consolidation may have re-homed support files first), so
         # complete it from the newest curator backup or a restore is hollow.
