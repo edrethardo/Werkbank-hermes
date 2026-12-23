@@ -16,7 +16,6 @@ import shlex
 import signal
 import stat
 import sys
-from functools import cache
 from itertools import pairwise
 from pathlib import Path
 from typing import Callable, Iterator, Optional, Union
@@ -504,27 +503,27 @@ _MAX_LIFECYCLE_SCAN_REMOTE_READS = 64
 class _LifecycleScanBudget:
     """Shared work budget for one complete referenced-script walk. ``refusal`` records why the walk
     failed closed for a reason other than a lifecycle command (budget, size, device, live SQLite,
-    cloud placeholder) so the caller can tell the model the real reason (#113944). ``only_reads``
-    answers whether everything the root command runs provably only reads (WB-1837)."""
+    cloud placeholder) so the caller can tell the model the real reason (#113944). ``leftover`` is the
+    refusal of a leftover the walk looks at last; it stands if the walk crashes before (WB-1837)."""
 
     __slots__ = (
         "bytes_remaining",
+        "leftover",
         "lines_remaining",
-        "only_reads",
         "paths_remaining",
         "refusal",
         "remote_reads_remaining",
         "scanned_bodies",
     )
 
-    def __init__(self, only_reads: Callable[[], bool] = lambda: False) -> None:
-        self.only_reads = only_reads
+    def __init__(self) -> None:
         # Read the module constants at construction so tests/operators can lower them at runtime.
         self.bytes_remaining = _MAX_LIFECYCLE_SCAN_BYTES
         self.lines_remaining = _MAX_LIFECYCLE_SCAN_LINES
         self.paths_remaining = _MAX_LIFECYCLE_SCAN_PATHS
         self.remote_reads_remaining = _MAX_LIFECYCLE_SCAN_REMOTE_READS
         self.refusal: Optional[str] = None
+        self.leftover: Optional[str] = None
         self.scanned_bodies: set[str] = set()
 
     def charge_text(self, text: str, *, written_body: bool = False) -> bool:
@@ -1415,79 +1414,6 @@ def _collect_heredoc_written_scripts(
     return written
 
 
-# --- words that are no script (WB-1837) --------------------------------------------------------
-
-# Commands that only read, whatever their arguments are: they start no program, evaluate no text and
-# write no file (a shell reads a script while it runs it, so a text that extends its script runs more).
-_READING_COMMANDS = frozenset(
-    ": basename cat cd cmp cut date df dirname du echo false grep head id ls md5sum pwd readlink realpath seq "
-    "sha256sum sleep stat tail tr true uname wc".split()
-)
-# Variables a shell or the loader gives a meaning. They decide what a plain name runs (PATH, zsh's path)
-# and how the rest of the text is read (LC_ALL), or the shell runs or evaluates their value
-# (PROMPT_COMMAND, `RANDOM='a[$(cmd)]'`).
-_SHELL_VARIABLE_RE = re.compile(
-    r"(?:BASH|COMP|DYLD_|EPOCH|HIST|HOST|LANG|LC_|LD_|OPT|POSIX|PROMPT|PS|READLINE_|SHELL)\w*"
-    r"|(?:CD|MAIL)?PATH|path|(?:OLD)?PWD|(?:READ)?NULLCMD|S?RANDOM|E?[UG]ID|PPID|MAILCHECK|DIRSTACK|FUNCNAME"
-    r"|COLUMNS|ENV|ERRNO|EXECIGNORE|FUNCNEST|GLOBIGNORE|GROUPS|HOME|IFS|LINENO|LINES|MACHTYPE|OSTYPE|PIPESTATUS"
-    r"|REPLY|SECONDS|SHLVL|TERM|TMOUT|_"
-)
-# A path that every shell passes on as it stands and that is the same file in every process (not /dev/fd/9).
-_PLAIN_ABSOLUTE_PATH_RE = re.compile(r"(?!/(?:dev|proc)/)(?:/(?!\.\.?(?:/|$))[A-Za-z0-9_.@%+=,:-]+)+")
-
-
-def _only_reads(words: list[str]) -> bool:
-    """Whether one command only reads. Known by its whole first word, never by a basename: ``./ls``,
-    ``$LS`` and every name not listed may be a script."""
-    name, args = words[0], words[1:]
-    if name == "set":
-        return all(re.fullmatch(r"-[eu]*o?|pipefail", arg) for arg in args)
-    if name == "exit":
-        return all(re.fullmatch(r"[0-9]+", arg) for arg in args)
-    return name in _READING_COMMANDS
-
-
-def _called_script(words: list[str]) -> Optional[str]:
-    """The script of ``/path …`` or ``bash /path …``; None for any other command."""
-    path = words[1] if words[0] in ("bash", "dash", "sh") and len(words) > 1 else words[0]
-    return path if _PLAIN_ABSOLUTE_PATH_RE.fullmatch(path) else None
-
-
-def _provably_only_reads(command: str, *, local: bool) -> bool:
-    """Whether a strict reading understands *command* and every script it calls, and all of that only
-    reads. False in every case of doubt. Judged as a whole, because a caller can change what a
-    harmless text does (PATH, an exported function, a ``$X`` in ``bash -c "…"``). Without *local* the
-    scripts lie on another machine, so none of them is known."""
-    from tools.shell_commands import read_shell_commands
-
-    budget = _LifecycleScanBudget()
-    known: set[str] = set()
-    texts = [command]
-    try:
-        while texts:
-            text = texts.pop()
-            reading = read_shell_commands(text) if budget.charge_text(text) else None
-            if reading is None or any(map(_SHELL_VARIABLE_RE.fullmatch, reading.assigned)):
-                return False
-            for words in reading.commands:
-                if _only_reads(words):
-                    continue
-                script = _called_script(words) if local else None
-                if script is None:
-                    return False
-                if script not in known:
-                    known.add(script)
-                    script_text, _ = _read_referenced_script(Path(script), max_bytes=budget.bytes_remaining)
-                    if not script_text:
-                        return False
-                    texts.append(script_text)
-    except Exception:
-        # The guard's outer boundary reads a crash as "the walk found nothing"; here it must not.
-        logger.warning("strict shell reading failed; the refusal stands", exc_info=True)
-        return False
-    return True
-
-
 def _is_leftover(reference: Path | _UnanchoredReference) -> bool:
     return isinstance(reference, _UnanchoredReference) and bool(_LEFTOVER_RE.match(reference.candidate))
 
@@ -1714,12 +1640,15 @@ def _contains_unsafe_gateway_action(
     # `/x/restart.sh` to os.system() executes it. Only the fail-closed verdicts (cloud placeholder,
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
-    for script_path, candidate_executed in _walk_candidates(command, walk_command, cwd, executed):
+    candidates = _walk_candidates(command, walk_command, cwd, executed)
+    if budget.leftover is None:
+        budget.leftover = next((ref.reason for ref, runs in candidates
+                                if runs and isinstance(ref, _UnanchoredReference) and _is_leftover(ref)), None)
+    for script_path, candidate_executed in candidates:
         if isinstance(script_path, _UnanchoredReference):  # fork: WB-1742
             # An executed relative script after an unknown `cd` (or too many): fail closed. A
-            # mere mention (masked heredoc body) has nothing to scan, and where everything provably
-            # only reads the word is no script but a leftover of the tokenizer (WB-1837).
-            if candidate_executed and not budget.only_reads():
+            # mere mention (masked heredoc body) has nothing to scan.
+            if candidate_executed:
                 return _refuse_unreadable(budget, Path(script_path.candidate), script_path.reason)
             continue
         if _scan_written_bodies(written.pop(_resolve_lenient(script_path), []), recurse, cwd, candidate_executed):
@@ -1793,7 +1722,7 @@ def scan_gateway_lifecycle(
     every terminal command until the gateway restarts (#77780, #78256), which is strictly worse than either
     verdict.
     """
-    budget = _LifecycleScanBudget(cache(lambda: _provably_only_reads(command, local=read_remote_script is None)))
+    budget = _LifecycleScanBudget()
     try:
         unsafe = _contains_unsafe_gateway_action(
             command, cwd=cwd, depth=0, visited=set(), budget=budget,
@@ -1807,13 +1736,16 @@ def scan_gateway_lifecycle(
             exc_info=True,
         )
         try:
-            return _direct_lifecycle_scan(command) or (
+            if _direct_lifecycle_scan(command) or (
                 gateway_pid is not None and _targets_gateway_pid(command, gateway_pid)
-            ), None
+            ):
+                return True, None
+            return budget.leftover is not None, budget.leftover
         except Exception:
             # If even the data-argument masker fails, fall to raw regex + submit scan: stay total.
-            return (contains_gateway_lifecycle_command(command)
-                    or contains_launchctl_submit_command(command)), None
+            if contains_gateway_lifecycle_command(command) or contains_launchctl_submit_command(command):
+                return True, None
+            return budget.leftover is not None, budget.leftover
 
 
 def contains_gateway_lifecycle_command_or_referenced_script(

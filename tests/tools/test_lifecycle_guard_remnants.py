@@ -1,10 +1,10 @@
-"""WB-1837: a refusal must be about a script, not about leftovers of the command line.
+"""WB-1837: a refusal about a leftover of the command line says so, and lifts nothing.
 
-``shlex`` knows no shell grammar, so the guard used to read ``)/..`` (out of nested quotes) or
-``>/dev/null`` (behind ``$(…)``) as an executed script it cannot find, and refused. Such a refusal is
-lifted only when a strict reader understands the whole command with every script it calls, and all of
-it only reads. Everything else stays refused: the counterexamples below really start a script (each one
-is run in bash with a harmless marker) and must never be lifted.
+``shlex`` knows no shell grammar, so the guard reads ``)/..`` (out of nested quotes) or ``>/dev/null``
+(behind ``$(…)``) as an executed script it cannot find, and refuses. That stays: telling a harmless
+leftover from a script start takes a second shell parser inside a protection boundary, and on 4,526 real
+scripts it lifted none. What changed is the wording and which word a refusal names. The verdicts are
+pinned here: the 29 logged refusals and every counterexample are refused, as they were before.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from cron.lifecycle_guard import scan_gateway_lifecycle
+from cron import lifecycle_guard
 from tools.terminal_tool_guards import gateway_lifecycle_block
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -26,30 +26,31 @@ _LIFECYCLE = "restart, stop, or uninstall the gateway"
 _UNKNOWN_DIR = "directory the guard cannot determine"
 _LEFTOVER = "ls $(pwd) >/dev/null"  # read as a script called `>/dev/null`
 
-# The 29 refusals of 2026-12-11..22 that named no script: 16 x `)/..`, 1 x `)/../…`, 9 x `>/dev/null`,
-# 2 x `>…/file` and 1 x `<`. By shape: id -> (leftover the log named, text).
-_FALSE_ALARMS = {
+# The 29 refusals of 2026-12-11..22 that named no script, by shape:
+# id -> (how often, word the log named, text, the same work written so that it can be scanned).
+_LOGGED_REFUSALS = {
     "own-directory": (
-        ")/..", 'BASE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)\necho "$BASE"'),
+        16, ")/..", 'BASE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)\necho "$BASE"',
+        'SELF=$(readlink -f "${BASH_SOURCE[0]}")\nBASE=$(cd "$(dirname "$SELF")/.." && pwd)\necho "$BASE"'),
     "sibling-of-own-directory": (
-        ")/../units/systemd",
-        'cd "$ROOT"\nUNITS=$(readlink -f "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../units/systemd")'),
+        1, ")/../units/systemd",
+        'cd "$ROOT"\nUNITS=$(readlink -f "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../units/systemd")',
+        'SELF=$(readlink -f "${BASH_SOURCE[0]}")\nUNITS=$(readlink -f "$(dirname "$SELF")/../units/systemd")\ncd "$ROOT"'),
     "redirect-behind-substitution": (
-        ">/dev/null", 'cd "$ROOT"\nwc -l -- $(ls src) >/dev/null 2>&1 || true'),
-    "argument-behind-substitution": (
-        "$OUT/counts.tsv", 'cd "$ROOT"\ncmp $(ls -t runs | head -1) "$OUT/counts.tsv"'),
-}
-
-# Leftovers that stay refused: id -> (leftover, text, the same work written as the refusal advises).
-# The first two are the `>…/file` refusals: a text that writes a file the guard does not know may
-# extend the running script. `<` is no leftover but code nobody scanned, see the last test.
-_KEPT = {
+        9, ">/dev/null", 'cd "$ROOT"\nwc -l -- $(ls src) >/dev/null 2>&1 || true',
+        'cd "$ROOT"\nwc -l >/dev/null 2>&1 -- $(ls src) || true'),
     "log-of-a-subshell": (
-        ">$OUT/train.log", '( cd "$ROOT" && ls runs ) >"$OUT/train.log" 2>&1 || true',
+        1, ">$OUT/train.log", '( cd "$ROOT" && ls runs ) >"$OUT/train.log" 2>&1 || true',
         'cd "$ROOT"\nls runs >"$OUT/train.log" 2>&1 || true'),
     "checksums-of-a-subshell": (
-        ">$OUT/sums.sha256", '( cd "$OUT" && find . -type f | sort | xargs sha256sum ) >"$OUT/sums.sha256"',
+        1, ">$OUT/sums.sha256", '( cd "$OUT" && find . -type f | sort | xargs sha256sum ) >"$OUT/sums.sha256"',
         'cd "$OUT"\nfind . -type f | sort | xargs sha256sum >"$OUT/sums.sha256"'),
+    # No leftover but code nobody scanned: there is no harmless way to write it.
+    "code-from-a-file": (1, "<", 'cd "$WORK"\nbash < "$TOOLS/deploy.sh"', None),
+}
+
+# The same leftovers in other surroundings: id -> (leftover, text, rewritten).
+_MORE_LEFTOVERS = {
     "lock-file": (
         "9>>$HOME/.cache/demo.lock", 'cd "$ROOT"\nexec 9>>"$HOME/.cache/demo.lock"\nls',
         'exec 9>>"$HOME/.cache/demo.lock"\ncd "$ROOT"\nls'),
@@ -59,6 +60,8 @@ _KEPT = {
         ")/..", 'BASE=$(cd "$(dirname "$(readlink -f "$0")")/.." && make)',
         'SELF=$(readlink -f "$0")\nBASE=$(cd "$(dirname "$SELF")/.." && make)'),
 }
+_LEFTOVERS = {
+    **{shape: case[1:] for shape, case in _LOGGED_REFUSALS.items() if case[3] is not None}, **_MORE_LEFTOVERS}
 
 # Each text starts a script in $WORK, a directory the guard cannot know. `restart.sh`, `shadow/ls`, `python`,
 # `cd`, `.venv/bin/python`, `>/dev/null` and `)/run` in it are scripts.
@@ -177,43 +180,23 @@ def _refusal(command: str, cwd: Path) -> str:
     return error
 
 
-# --- the false alarms are gone -----------------------------------------------------------------
+# --- the verdicts: nothing that was refused is lifted ------------------------------------------
 
-@pytest.mark.parametrize("shape", _FALSE_ALARMS)
-def test_leftover_is_not_a_script_when_typed(session, shape):
-    assert _error(_FALSE_ALARMS[shape][1], session) is None
-
-
-@pytest.mark.parametrize("shape", _FALSE_ALARMS)
-def test_leftover_is_not_a_script_inside_a_called_script(session, shape):
-    script = _script(session.parent / "tools" / "report", f"set -euo pipefail  # strict\n{_FALSE_ALARMS[shape][1]}\nexit 0")
-    assert _error(f"bash {shlex.quote(str(script))}", session) is None
+def test_the_log_is_covered_completely():
+    assert sum(case[0] for case in _LOGGED_REFUSALS.values()) == 29
 
 
-@pytest.mark.parametrize("give_up", ["unclear", "crash"])
-@pytest.mark.parametrize("shape", _FALSE_ALARMS)
-def test_without_the_strict_reading_the_refusal_stands(session, monkeypatch, shape, give_up):
-    """Fail closed, and proof that each shape reproduces the leftover the log named."""
-    def reader(_text):
-        if give_up == "crash":
-            raise RuntimeError("reader bug")
+@pytest.mark.parametrize("shape", _LOGGED_REFUSALS)
+def test_logged_refusal_stands_typed_and_inside_a_called_script(session, shape):
+    _count, word, text, _rewritten = _LOGGED_REFUSALS[shape]
+    assert f"`{word}`" in _refusal(text, session)
+    script = _script(session.parent / "tools" / "report", f"set -euo pipefail  # strict\n{text}\nexit 0")
+    assert f"`{word}`" in _refusal(f"bash {shlex.quote(str(script))}", session)
 
-    monkeypatch.setattr("tools.shell_commands.read_shell_commands", reader)
-    leftover, text = _FALSE_ALARMS[shape]
-    assert f"`{leftover}`" in _refusal(text, session)
-
-
-def test_the_test_runner_can_be_called_from_inside_the_gateway(session):
-    """9 of the 29 refusals hit scripts/run_tests.sh, the only allowed way to run tests."""
-    runner = shlex.quote(str(_REPO / "scripts" / "run_tests.sh"))
-    assert _error(f"{runner} tests/tools/test_lifecycle_guard_remnants.py", session) is None
-
-
-# --- whatever starts a script stays refused ----------------------------------------------------
 
 @pytest.mark.parametrize("position", ["before", "after"])
 @pytest.mark.parametrize("shape", _STARTS_A_SCRIPT)
-def test_script_start_beside_a_leftover_stays_refused(session, shape, position):
+def test_script_start_beside_a_leftover_is_refused(session, shape, position):
     lines = [_LEFTOVER, _STARTS_A_SCRIPT[shape]]
     text = "\n".join(['cd "$WORK"', *(lines if position == "after" else reversed(lines))])
     assert _error(text, session) is not None
@@ -230,7 +213,7 @@ def test_counterexample_really_starts_a_script(work, shape):
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("command", ['cat code >>"$0"', 'S=$0; echo ./restart.sh >>"$S"'])
-def test_script_that_extends_itself_stays_refused(session, work, command):
+def test_script_that_extends_itself_is_refused(session, work, command):
     """bash reads a script while it runs it, so what the text writes may run as well."""
     (work / "code").write_text("./restart.sh\n", encoding="utf-8")
     script = _script(session.parent / "tools" / "report", f'cd "$WORK"\n{_LEFTOVER}\n{command}')
@@ -258,97 +241,62 @@ _CHANGED_BY_THE_CALLER = {
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("shape", _CHANGED_BY_THE_CALLER)
-def test_reading_text_that_its_caller_changes_stays_refused(session, work, shape):
+def test_reading_text_that_its_caller_changes_is_refused(session, work, shape):
     (work / "payload").write_text("; ./restart.sh", encoding="utf-8")
     report = _script(session.parent / "tools" / "report", f'cd "$WORK"\n{_LEFTOVER}')
-    assert _error(f"bash {report}", session) is None and _error(str(report), session) is None
     text = _CHANGED_BY_THE_CALLER[shape].replace("REPORT", str(report)).replace("INNER", f"cd $WORK; {_LEFTOVER}")
     assert _error(text, session) is not None
     assert _ran(["-c", text], work)
 
 
-def test_script_that_calls_a_reading_script_is_judged_with_it(session):
-    tools = session.parent / "tools"
-    report = _script(tools / "report", f'cd "$WORK"\n{_LEFTOVER}\nbash {tools / "helper"} "$1"\n{tools / "report"}')
-    _script(tools / "helper", "wc -l $(ls)")
-    assert _error(f"{report} x", session) is None
-    for helper in ("touch x", 'PATH="$1"', "make"):
-        _script(tools / "helper", helper)
-        assert "`>/dev/null`" in _refusal(f"{report} x", session)
-
-
-@pytest.mark.parametrize("call", ["bash -x", "bash -i", "env", "nohup", "source", "."])
-def test_only_a_plain_call_of_a_reading_script_is_lifted(session, call):
-    report = _script(session.parent / "tools" / "report", f'cd "$WORK"\n{_LEFTOVER}')
-    assert _error(f"{call} {report}", session) is not None
+@pytest.mark.parametrize("call", ["", "bash", "bash -x", "bash -i", "env", "nohup", "source", "."])
+def test_no_call_of_a_reading_script_is_lifted(session, call):
+    report = _script(session.parent / "tools" / "report", f'cd "$WORK"\n{_LEFTOVER}\nbash {session.parent}/tools/helper')
+    for helper in ("wc -l", "touch x", 'PATH="$1"', "make"):
+        _script(session.parent / "tools" / "helper", helper)
+        assert "`>/dev/null`" in _refusal(f"{call} {report} x".strip(), session)
 
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("folder", ["/dev/fd", "/proc/self/fd", "//dev/fd", "/usr/../dev/fd"])
-def test_path_that_is_another_file_in_another_process_stays_refused(session, folder):
+def test_path_that_is_another_file_in_another_process_is_refused(session, folder):
     report = _script(session.parent / "tools" / "report", f'cd "$WORK"\n{_LEFTOVER}')
     with report.open(encoding="utf-8") as handle:
         assert _error(f"bash {folder}/{handle.fileno()}", session) is not None
 
 
-def test_scripts_on_another_machine_are_not_judged_by_a_local_file(session):
+def test_a_leftover_is_refused_on_another_machine_too(session):
     report = _script(session.parent / "tools" / "report", f'cd "$WORK"\n{_LEFTOVER}')
-    for command, refused in ((f"bash {report}", True), (f'cd "$WORK"\n{_LEFTOVER}', False)):
-        unsafe, _reason = scan_gateway_lifecycle(command, cwd=str(session), read_remote_script=lambda _path: None)
-        assert unsafe is refused
-
-
-def test_harmless_looking_script_with_a_gateway_restart_stays_blocked(session):
-    report = _script(session.parent / "tools" / "nightly-report",
-                     f'cd "$DATA"\n{_LEFTOVER}\nwc -l $(ls) >/dev/null\nhermes gateway restart')
-    command = f"cd {shlex.quote(str(session))} && {shlex.quote(str(report))} --format text"
-    assert _LIFECYCLE in _refusal(command, session)
+    for command in (f"bash {report}", f'cd "$WORK"\n{_LEFTOVER}'):
+        unsafe, _reason = lifecycle_guard.scan_gateway_lifecycle(
+            command, cwd=str(session), read_remote_script=lambda _path: None)
+        assert unsafe is True
 
 
 @pytest.mark.parametrize("command", [
+    "ls", "wc -l runs", "exit 0", "set -eu", "MY_PATH=x",  # only read, and are refused like the rest
     "make", "python3 -m demo", "npm test", "unknown-program", "kill 1", "git ls-files",  # core.fsmonitor hook
     "sort --compress-program=./restart.sh runs", "find . -delete", "xargs ls", "command ls", "exec ls", "env ls",
     "exec <restart.sh",  # a shell that reads its commands from stdin goes on with the script
     "alias ls=./restart.sh", "hash -p ./restart.sh ls", "set -k", "set -x", 'set "$OPTIONS"', "export A=1",
     'uniq code "$0"', 'sort -o "$0" code', 'tee "$0"', "touch x",  # write files
-])
-def test_command_that_may_do_more_than_read_keeps_the_refusal(session, command):
-    assert _error(f'cd "$WORK"\n{_LEFTOVER}\n{command}', session) is not None
-
-
-# A shell evaluates some text as an expression, and `a[$(./restart.sh)]` in it runs the script. The text
-# may come from a file or be put together from harmless pieces.
-@pytest.mark.parametrize("command", [
+    # A shell evaluates some text as an expression, and `a[$(./restart.sh)]` in it runs the script.
     "D='$'; X=\"a[$D(./restart.sh)]\"", "X=$(cat payload); ls {a[X]}>/dev/null", "echo $a[X]",
     '[ -v "$(cat payload)" ]', 'test -v "$(cat payload)"', "test -v a", 'exit "$(cat payload)"', "exit X",
     "echo ${a[X]}", "echo ${HOME:X}", "echo ${!X}", "echo ${!X*}", "echo ${PS4:=x}",
     "RANDOM=$(cat payload)", "SECONDS=$(cat payload)", "OPTIND+=$(cat payload)",
+    # Variables that change what a plain name runs, are run themselves, or change how text is read.
+    *(f"{name}=x" for name in (
+        "PATH", "path", "EXECIGNORE", "BASH_ENV", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "NULLCMD", "PS4",
+        "PROMPT_COMMAND", "COLUMNS", "LC_ALL", "LANG", "POSIXLY_CORRECT")),
 ])
-def test_text_that_a_shell_evaluates_keeps_the_refusal(session, command):
+def test_nothing_beside_a_leftover_lifts_its_refusal(session, command):
     assert _error(f'cd "$WORK"\n{_LEFTOVER}\n{command}', session) is not None
-
-
-@pytest.mark.parametrize("name", [
-    "PATH", "path", "EXECIGNORE", "BASH_ENV", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",  # what a plain name runs
-    "NULLCMD", "PS4", "PROMPT_COMMAND", "COLUMNS",  # run or evaluated by a shell
-    "LC_ALL", "LANG", "POSIXLY_CORRECT",  # how a shell reads the text behind it
-])
-def test_variable_that_changes_the_shell_keeps_the_refusal(session, name):
-    assert _error(f'cd "$WORK"\n{_LEFTOVER}\n{name}=x', session) is not None
-    assert _error(f'cd "$WORK"\n{_LEFTOVER}\nMY_{name}=x', session) is None
-
-
-@pytest.mark.platforms("linux")
-def test_every_variable_bash_knows_keeps_the_refusal(session):
-    names = subprocess.run(["bash", "--norc", "-c", "compgen -v"], env={"PATH": "/usr/bin:/bin"},
-                           capture_output=True, text=True, check=True, timeout=20).stdout.split()
-    assert "RANDOM" in names
-    assert [name for name in names if _error(f'cd "$WORK"\n{_LEFTOVER}\n{name}=x', session) is None] == []
 
 
 # --- programs ----------------------------------------------------------------------------------
 
-def test_program_in_an_unknown_directory_stays_refused(session):
+def test_program_in_an_unknown_directory_is_refused(session):
     """`.venv/bin/python` looks like a program, but only its content could tell."""
     assert "`.venv/bin/python`" in _refusal('cd "$PROJECT" && .venv/bin/python -m demo', session)
 
@@ -365,15 +313,21 @@ def test_program_by_absolute_path_is_judged_by_its_content(session):
     assert _LIFECYCLE in _refusal(f'cd "$PROJECT" && {shlex.quote(str(venv / "python"))} -m demo', session)
 
 
-# --- the refusal names what matters ------------------------------------------------------------
+# --- the refusal names what matters, and its advice works --------------------------------------
 
-@pytest.mark.parametrize("shape", _KEPT)
-def test_leftover_that_stays_refused_says_what_to_do(session, shape):
-    leftover, text, rewritten = _KEPT[shape]
+@pytest.mark.parametrize("shape", _LEFTOVERS)
+def test_refusal_for_a_leftover_says_what_to_do(session, shape):
+    leftover, text, rewritten = _LEFTOVERS[shape]
     error = _refusal(text, session)
     assert f"`{leftover}`" in error and "Split it into simpler commands, or move it in front of the `cd`" in error
     assert _UNKNOWN_DIR not in error and "absolute path" not in error
     assert _error(rewritten, session) is None
+
+
+def test_the_test_runner_can_be_called_from_inside_the_gateway(session):
+    """9 of the 29 refusals hit scripts/run_tests.sh, the only allowed way to run tests."""
+    runner = shlex.quote(str(_REPO / "scripts" / "run_tests.sh"))
+    assert _error(f"{runner} tests/tools/test_lifecycle_guard_remnants.py", session) is None
 
 
 def test_refusal_names_the_script_instead_of_the_leftover(session):
@@ -384,6 +338,24 @@ def test_refusal_names_the_script_instead_of_the_leftover(session):
 def test_a_restart_in_a_known_script_is_named_before_any_leftover(session):
     helper = _script(session.parent / "tools" / "helper", "hermes gateway restart")
     assert _LIFECYCLE in _refusal(f'cd "$WORK"\n{_LEFTOVER}\n{shlex.quote(str(helper))}', session)
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["typed", "in-a-script"])
+def test_a_crash_behind_a_leftover_does_not_lift_its_refusal(session, monkeypatch, nested):
+    """Leftovers are looked at last. The walk used to refuse at the leftover, before it read the script
+    whose scan now crashes; a crash otherwise counts as "the walk found nothing"."""
+    helper = _script(session.parent / "tools" / "helper", "ls")
+    text = f'cd "$WORK"\n{_LEFTOVER}\n{shlex.quote(str(helper))}'
+    if nested:
+        text = shlex.quote(str(_script(session.parent / "tools" / "report", text)))
+    real = lifecycle_guard._read_referenced_script
+
+    def crash(path, **kwargs):
+        if path.name == "helper":
+            raise RuntimeError("scanner bug")
+        return real(path, **kwargs)
+    monkeypatch.setattr(lifecycle_guard, "_read_referenced_script", crash)
+    assert "`>/dev/null`" in _refusal(text, session)
 
 
 def test_code_fed_to_a_shell_is_not_taken_for_a_leftover(session):
