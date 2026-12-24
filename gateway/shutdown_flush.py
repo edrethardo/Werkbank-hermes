@@ -128,7 +128,10 @@ def flush_plugin_message(session_key: str, text: str, *, seq: int, plugin_id: st
                          client_message_id: Optional[str] = None, media=()) -> bool:  # fork: werkbank-chat (WB-1801)
     """Spool one accepted plugin message that was still waiting at gateway stop, in the slot-flush shape.
     ``display_metadata`` rides along, so the replayed row names its sender's id like a turn's own row; its
-    attachments stay where they are and are named in the text. True when the file was written."""
+    attachments stay where they are and are named in the text. Without a sender's id it is the plugin's own
+    line, and its row says so like a turn's (WB-1845), else a surface takes it for the owner's words. True
+    when the file was written."""
+    from gateway.response_filters import INTERNAL_NOTIFICATION_DISPLAY_KIND
     notes = [f"[Attachment: {path} ({mtype})]" for path, mtype in media]
     metadata = {"hermes_plugin_id": plugin_id,
                 **({"client_message_id": client_message_id} if client_message_id else {})}
@@ -138,7 +141,8 @@ def flush_plugin_message(session_key: str, text: str, *, seq: int, plugin_id: st
         logger.warning("Pending-message spool unavailable", exc_info=True)
         return False
     return _flush_value(flush_dir, "plugin", session_key,
-                        {"text": "\n".join([text, *notes]), "display_metadata": metadata},
+                        {"text": "\n".join([text, *notes]), "display_metadata": metadata,
+                         **({} if client_message_id else {"display_kind": INTERNAL_NOTIFICATION_DISPLAY_KIND})},
                         reason="plugin_waiting", ts=int(time.time()), seq=seq)
 
 
@@ -454,8 +458,10 @@ def _recover_one_payload(session_db, path: Path, payload: dict[str, Any], *,
                        "The message text is preserved in %s", session_key, path)
         return False
     metadata = data.get("display_metadata")  # fork: werkbank-chat (WB-1801) — flush_plugin_message
+    kind = data.get("display_kind")  # fork: werkbank-chat (WB-1845)
     target_db.append_message(session_id=session_id, role="user", content=text,
                              timestamp=payload.get("ts", int(time.time())),
+                             **({"display_kind": kind} if isinstance(kind, str) else {}),
                              **({"display_metadata": metadata} if isinstance(metadata, dict) else {}))
     return True
 

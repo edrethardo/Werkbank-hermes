@@ -184,6 +184,10 @@ listeners that do not know the type ignore it.
   ```
 
   The token is random per notice and never part of the text; `[` and `]` in the name become `(` `)`.
+  In a chat without a platform message it shares the in-process lane with finished subagents (WB-1844):
+  one turn at a time, notices among themselves in order. A start that fails there is tried again, three
+  times in all; after that, and when the gateway stops while the notice waits, the text is written to
+  disk and is a system row of the session after the next gateway start (it starts no turn then).
   Limit: a notice still waiting when `/new` drops the session's queue is gone without an event
   (`user.dropped` names only messages with a client id).
 * `POST /v1/s/{key}/uploads {name, data}` (WB-1174, `uploads.py`) → `{upload_id, name, type, size, kind}`.

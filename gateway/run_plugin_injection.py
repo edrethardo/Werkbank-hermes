@@ -31,6 +31,8 @@ _PLUGIN_PRODUCER = "plugin"
 # fork: werkbank-chat (WB-1801) — ``_run_in_process_plugin_turn``: re-check of a busy lane (the drain's own
 # classic-slot retry interval), and of a started turn's claim of the running slot; how long that start may take.
 _LANE_RETRY_S, _SLOT_POLL_S, _START_LIMIT_S = 0.25, 0.02, 120.0
+# fork: WB-1845 — starts of a message nobody can send again (no client id), and the pause between two
+_START_ATTEMPTS, _START_RETRY_S = 3, 2.0
 _ACCEPTED_SEQ = itertools.count()
 
 
@@ -52,6 +54,7 @@ class _AcceptedMessage:  # fork: werkbank-chat (WB-1801)
     reset: bool = False         # /new came during that hand-over
     announced: bool = False
     drop_reason: str = "not_routed"
+    keep: bool = False          # WB-1845: its starts failed and nobody can send it again: spooled, not dropped
 
 
 def _plugin_admission(row) -> bool:
@@ -515,12 +518,12 @@ class GatewayPluginInjectionMixin:
         return spooled
 
     def _settle_unrouted(self, accepted: _AcceptedMessage) -> bool:
-        """The dispatch gave the message up: keep it for the next start when the gateway is stopping, else
-        drop it audibly. Always ``False``: it was not routed."""
+        """The dispatch gave the message up: keep it for the next start when the gateway is stopping (or
+        ``keep`` says so), else drop it audibly. Always ``False``: it was not routed."""
         accepted.handing_over = False
         if accepted.reset:
             self._drop_accepted(accepted, "reset")
-        elif not self._plugin_injection_accepting():
+        elif accepted.keep or not self._plugin_injection_accepting():
             self._spool_accepted(accepted)
         else:
             self._drop_accepted(accepted, accepted.drop_reason)
@@ -671,40 +674,68 @@ class GatewayPluginInjectionMixin:
         starts only while the lane is free, and until it holds the running slot no admission is claimed
         there (``SessionAuthority.in_process_starts``; from then on ``_classic_turn_holds`` parks the
         FIFO). While it waits, a human message may be admitted: then *admit* takes this one into the FIFO
-        behind it. A /stop leaves it waiting, a /new drops it (``_drop_accepted_for_reset``)."""
+        behind it. A /stop leaves it waiting, a /new drops it (``_drop_accepted_for_reset``).
+
+        WB-1845: a failed start is told to the sender by its client id (``user.dropped``), who sends it
+        again. A message without one (a board notice) has no such sender: it is started again here, at most
+        ``_START_ATTEMPTS`` times, then kept for the next gateway start. A start that lost the lane to
+        somebody else does not count, and at the session cap it waits instead of being refused."""
+        import copy
         from gateway.session_automation import wake_route_envelope
         from gateway.session_events import taken_by_gateway
         session_key, plugin_id = accepted.session_key, accepted.plugin_id
+        resendable = bool(accepted.client_message_id)
+
+        def lane_open():
+            return (self._in_process_lane_open(authority, adapter, session_key)
+                    and (resendable or self._active_session_limit_message(session_key) is None))
+        started, failed = None, 0  # the event of the last failed start, how many of them count
         while True:
             if accepted.reset or not self._is_accepted(accepted) or not self._plugin_injection_accepting():
                 return False
             entry = await self.async_session_store.lookup_by_session_key(session_key)
             if entry is None:
                 return False
-            if await asyncio.to_thread(wake_route_envelope, authority, entry) is not None:
+            fifo_open = await asyncio.to_thread(wake_route_envelope, authority, entry) is not None
+            if started is not None and taken_by_gateway(started):
+                return True  # the start given up on ran after all: never a second turn for it
+            if fifo_open:
                 admitted = await admit(entry.session_id)  # the route may have moved while this waited
                 if admitted is not None:
                     return admitted
             # No await from these checks to the adapter's session guard and the start mark.
-            if (self._is_accepted(accepted) and not accepted.reset and self._plugin_injection_accepting()
-                    and self._in_process_lane_open(authority, adapter, session_key)):
-                break
-            if self._is_accepted(accepted):
-                self._announce_accepted(accepted)
-            await asyncio.sleep(_LANE_RETRY_S)
-        event.metadata["gateway_session_id"] = entry.session_id
-        accepted.handing_over = True
-        try:
-            failure, _turn = await self._start_in_process_turn(authority, adapter, event, session_key)
-        except BaseException:
-            accepted.handing_over = taken_by_gateway(event)
-            raise
-        if failure is not None:
+            if not (self._is_accepted(accepted) and not accepted.reset and self._plugin_injection_accepting()
+                    and lane_open()):
+                if self._is_accepted(accepted):
+                    self._announce_accepted(accepted)
+                await asyncio.sleep(_LANE_RETRY_S)
+                continue
+            if failed >= _START_ATTEMPTS:
+                accepted.keep = True
+                logger.warning("Plugin message injection: %d starts failed (%s), kept for the next gateway start: "
+                               "plugin=%s session=%s", failed, accepted.drop_reason, plugin_id, session_key)
+                return False
+            started = copy.copy(event)  # a failed start leaves its marks on its own copy
+            started.metadata = {**event.metadata, "gateway_session_id": entry.session_id}
+            accepted.handing_over = True
+            try:
+                failure, _turn = await self._start_in_process_turn(authority, adapter, started, session_key)
+            except BaseException as exc:
+                accepted.handing_over = taken_by_gateway(started)
+                if resendable or accepted.handing_over or not isinstance(exc, Exception):
+                    raise
+                logger.warning("Plugin turn start failed: plugin=%s session=%s", plugin_id, session_key, exc_info=True)
+                failure = "error"
+            if failure is None:
+                logger.info("Plugin message injection dispatched in process: plugin=%s session=%s session_id=%s",
+                            plugin_id, session_key, entry.session_id)
+                return True
             accepted.drop_reason = failure
-            return False
-        logger.info("Plugin message injection dispatched in process: plugin=%s session=%s session_id=%s",
-                    plugin_id, session_key, entry.session_id)
-        return True
+            if resendable:
+                return False
+            accepted.handing_over = False
+            failed += failure != "not_started" or lane_open()  # else somebody else took the lane
+            await asyncio.sleep(_START_RETRY_S)
 
     def _in_process_lane_open(self, authority, adapter, session_key: str) -> bool:  # fork: werkbank-chat (WB-1844)
         """An in-process turn (a plugin message, a completion) may start on the route now. Sync: the caller
