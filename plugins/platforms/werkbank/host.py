@@ -123,6 +123,14 @@ class GatewayHost:
         ok = self.ctx.inject_message(text, session_key=session_key, **kwargs)
         return bool(ok), self.supports_client_message_id
 
+    def notify(self, session_key: str, text: str) -> bool:
+        """WB-1845: *text* as this plugin's OWN internal line into an existing session (``notices.py``):
+        no client message id, no mirror, so nothing can take it for the owner's message. It starts a turn;
+        while one runs it waits its turn like a board message."""
+        if not self.injection_possible():
+            return False
+        return bool(self.ctx.inject_message(text, session_key=session_key))
+
     def interrupt(self, session_key: str) -> Optional[bool]:
         if not self.supports_interrupt:
             return None
@@ -195,7 +203,11 @@ class GatewayHost:
         if not session_id or not session_key:
             raise NewSessionRefused(502, "Das neue Thema hat keine Sitzung bekommen.")
         try:
-            ok = bool(self.ctx.inject_message(text, origin=dest.to_dict()))
+            # WB-1845: under the session authority a plugin may continue a chat but not open one, so the
+            # origin of a thread without a human message is refused; its session exists now, and by key
+            # the same instruction takes the lane of a board message.
+            ok = (bool(self.ctx.inject_message(text, origin=dest.to_dict()))
+                  or bool(self.ctx.inject_message(text, session_key=session_key)))
         except Exception:
             ok = False
         if not ok:

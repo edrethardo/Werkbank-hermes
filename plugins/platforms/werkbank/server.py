@@ -28,6 +28,7 @@ from . import rootfreigabe as rootfreigabe_mod  # fork: WB-1486 (…/root/{id})
 from . import commands as commands_mod
 from . import dropped as dropped_mod
 from . import mirror as mirror_mod
+from . import notices as notices_mod  # fork: WB-1845 (…/notice)
 from . import outbox as outbox_mod
 from . import subagents as subagents_mod
 from . import uploads as uploads_mod
@@ -740,6 +741,8 @@ def _handler(app: WerkbankServer):
             what = parts[3:]
             if what == ["messages"]:
                 return self._message(key, body)
+            if what == ["notice"]:                           # WB-1845: subchat request / handover
+                return self._notice(key, body)
             if what == ["uploads"]:
                 return self._upload(key, body)
             if what == ["uploads", "begin"]:                # WB-1574: a video in pieces
@@ -953,6 +956,31 @@ def _handler(app: WerkbankServer):
                 app.give_file_transfer()
             self._in_time()
             self._json(200, {"index": out["index"], "received": out["received"], "chunks": out["chunks"]})
+
+        def _notice(self, key: str, body: Dict[str, Any]):
+            """WB-1845: the board's own line into this session (``notices.py``), never the owner's message.
+            ``notice_id`` is taken once, like a message's id; the text is never logged."""
+            notice_id = body.get("notice_id")
+            if not isinstance(notice_id, str) or not ID_RE.fullmatch(notice_id):
+                return self._refuse(400, "bad notice_id", "Ungültige Hinweis-ID.", accepted=False)
+            try:
+                kind, subchat, name, text = notices_mod.check(body)
+            except notices_mod.BadNotice as e:
+                return self._refuse(400, e.error, e.grund, accepted=False)
+            if not app.buffers.accept_id(key, notice_id, awaits_event=False):
+                return self._refuse(409, "duplicate", "Dieser Hinweis wurde schon angenommen.", accepted=False)
+            text, _masked = _secret_intake(key, text)
+            try:
+                accepted = bool(app.host.notify(key, notices_mod.frame(kind, subchat, name, text)))
+            except Exception:
+                accepted = False
+            if not accepted:
+                app.buffers.release_id(key, notice_id)
+                logger.info("werkbank: notice refused by the gateway (text not logged)")
+                return self._refuse(503, "not accepted", "Hermes hat den Hinweis nicht angenommen (Gateway nicht "
+                                                         "bereit oder allow_gateway_injection fehlt).", accepted=False)
+            logger.info("werkbank: notice from the board accepted (%s)", kind)
+            self._json(200, {"accepted": True})
 
         def _message(self, key: str, body: Dict[str, Any]):
             text = body.get("text")

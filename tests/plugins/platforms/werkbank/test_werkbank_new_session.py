@@ -210,7 +210,8 @@ def test_host_start_refused_is_503_with_the_session_named(tmp_path, loop):
     # the board keeps it as a draft: the refusal carries what exists (WB-1342 Nachbesserung)
     assert e.value.extra == {"angelegt": True, "session_id": NEW_SID,
                              "session_key": "agent:main:telegram:dm:4711:77", "thread_id": "77"}
-    assert len(injected) == 1
+    # the origin first, then the new session's key (WB-1845); both refused
+    assert [sorted(kw) for _, kw in injected] == [["origin"], ["session_key"]]
 
 
 def test_host_gateway_not_running_names_nothing(tmp_path, loop):
