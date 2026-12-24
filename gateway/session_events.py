@@ -42,7 +42,8 @@ Callback contract (kwargs; narrow signatures receive only what they declare)::
 
 Event types: ``user.message`` (delivery turn|nachgeschoben|eingereiht, client_message_id,
 ``injected_by`` = the injecting plugin's id for a plugin injection), ``user.dropped`` (an accepted
-plugin message that will never run: ``client_message_id``, ``reason`` — fork: werkbank-chat),
+plugin message that will never run: ``client_message_id`` or a notice's ``notice_id``, ``reason``
+— fork: werkbank-chat),
 ``turn.start``, ``text.delta``, ``text.interim``, ``tool.start``, ``tool.progress``, ``tool.end``
 (output capped to 4 KB, ``truncated``), ``subagent.start|progress|end``, ``status``,
 ``approval.request|resolved|expired|cancelled``, ``approval.retried`` (an expired request re-run from
@@ -507,11 +508,13 @@ def _was_waiting(session_key: Optional[str], client_message_id: Any) -> bool:  #
 
 
 def user_dropped(session_key: str, client_message_id: Optional[str], plugin_id: str, reason: str, *,
-                 session_id: Optional[str] = None) -> None:  # fork: werkbank-chat (WB-1801)
-    """``user.dropped``: an accepted plugin message that will never run; its id may be sent again."""
+                 session_id: Optional[str] = None, notice_id: Optional[str] = None) -> None:  # fork: werkbank-chat (WB-1801)
+    """``user.dropped``: an accepted plugin message that will never run; its id may be sent again. A notice
+    (WB-1845) is named in ``notice_id`` alone: under ``id`` a chat would draw it as the owner's message."""
     _was_waiting(session_key, client_message_id)
     emit(session_key, session_id, None, "user.dropped", client_message_id, None,
-         {"client_message_id": client_message_id, "reason": reason}, origin=plugin_id)
+         {"client_message_id": client_message_id, "reason": reason,
+          **({"notice_id": notice_id} if notice_id else {})}, origin=plugin_id)
 
 
 def user_message(session_key: Optional[str], event: Any, delivery: str, *, session_id: Optional[str] = None,

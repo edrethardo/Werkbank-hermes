@@ -31,6 +31,9 @@ _PLUGIN_PRODUCER = "plugin"
 # fork: werkbank-chat (WB-1801) — ``_run_in_process_plugin_turn``: re-check of a busy lane (the drain's own
 # classic-slot retry interval), and of a started turn's claim of the running slot; how long that start may take.
 _LANE_RETRY_S, _SLOT_POLL_S, _START_LIMIT_S = 0.25, 0.02, 120.0
+# fork: WB-1845 — starts of a message nobody can send again (no client id), and the pause between two; how
+# long it may wait at the session cap, where it holds back the chat's later plugin messages
+_START_ATTEMPTS, _START_RETRY_S, _CAP_WAIT_LIMIT_S = 3, 2.0, 60.0
 _ACCEPTED_SEQ = itertools.count()
 
 
@@ -47,11 +50,13 @@ class _AcceptedMessage:  # fork: werkbank-chat (WB-1801)
     client_message_id: Optional[str] = None
     media_urls: Optional[list] = None
     media_types: Optional[list] = None
+    notice_id: Optional[str] = None  # WB-1845: the plugin's own notice, named when it is dropped
     source: Any = None
     handing_over: bool = False  # an admission or an adapter start is in flight: its outcome decides
     reset: bool = False         # /new came during that hand-over
     announced: bool = False
     drop_reason: str = "not_routed"
+    keep: bool = False          # WB-1845: given up, and without any id no drop could name it: spooled
 
 
 def _plugin_admission(row) -> bool:
@@ -166,6 +171,22 @@ def _client_message_id_meta(client_message_id: Optional[str]) -> dict:  # fork: 
     return {"client_message_id": client_message_id} if client_message_id else {}  # fork: werkbank-chat
 
 
+NOTICE_KEY = "hermes_notice_id"  # fork: WB-1845 — in the event metadata
+
+
+def _notice_meta(notice_id: Optional[str]) -> dict:  # fork: WB-1845
+    return {NOTICE_KEY: notice_id} if notice_id else {}
+
+
+def board_notice_id(event: Any) -> Optional[str]:  # fork: WB-1845
+    """The id of the plugin notice *event* carries (``inject_message(notice_id=…)``), else ``None``.
+
+    A notice may hold another agent's text, framed as data by the plugin: whatever would act on its words
+    or load what they name (``@`` references) must leave it exactly as it is."""
+    notice_id = (getattr(event, "metadata", None) or {}).get(NOTICE_KEY)
+    return notice_id if injecting_plugin(event) and isinstance(notice_id, str) and notice_id else None
+
+
 def injecting_plugin(event: Any) -> Optional[str]:  # fork: werkbank-chat (WB-1182)
     """The id of the plugin that injected *event* (``PluginContext.inject_message``), else ``None``.
 
@@ -239,6 +260,7 @@ class GatewayPluginInjectionMixin:
         reply_to_message_id: Optional[str] = None,  # fork: werkbank-chat
         media_urls: Optional[list] = None, media_types: Optional[list] = None,  # fork: werkbank-chat
         as_command: bool = False,  # fork: werkbank-chat (WB-1256)
+        notice_id: Optional[str] = None,  # fork: WB-1845 — ``session_key`` only
         keyless: bool = False, calling_session_key: str = "",
     ) -> bool:
         """Schedule a plugin-triggered turn on the live gateway loop (thread-safe).
@@ -285,9 +307,10 @@ class GatewayPluginInjectionMixin:
             target = f"session={session_key}"
             accepted = None if as_command else self._accept_plugin_message(  # fork: werkbank-chat (WB-1801)
                 session_key, content=content, plugin_id=plugin_id, client_message_id=client_message_id,
-                media_urls=media_urls, media_types=media_types)
+                media_urls=media_urls, media_types=media_types, notice_id=notice_id)
             coro = self._dispatch_plugin_message_injection(
                 session_key=session_key, content=content, plugin_id=plugin_id, plugin_home=plugin_home,
+                **({"notice_id": notice_id} if notice_id else {}),  # fork: WB-1845
                 client_message_id=client_message_id,  # fork: werkbank-chat
                 reply_to_message_id=reply_to_message_id,  # fork: werkbank-chat
                 media_urls=media_urls, media_types=media_types,  # fork: werkbank-chat
@@ -431,10 +454,11 @@ class GatewayPluginInjectionMixin:
 
     def _accept_plugin_message(self, session_key: str, *, content: str, plugin_id: str,
                                client_message_id: Optional[str] = None, media_urls: Optional[list] = None,
-                               media_types: Optional[list] = None, **_ignored: Any) -> _AcceptedMessage:
+                               media_types: Optional[list] = None, notice_id: Optional[str] = None,
+                               **_ignored: Any) -> _AcceptedMessage:
         """Register a message before the plugin is told ``True`` for it (any thread)."""
         accepted = _AcceptedMessage(next(_ACCEPTED_SEQ), session_key, content, plugin_id, client_message_id,
-                                    media_urls, media_types)
+                                    media_urls, media_types, notice_id)
         self.__dict__.setdefault("_accepted_plugin_messages", {})[accepted.seq] = accepted
         return accepted
 
@@ -474,10 +498,11 @@ class GatewayPluginInjectionMixin:
         if not self._settle_accepted(accepted):
             return False
         logger.warning("Plugin message injection dropped (%s): plugin=%s session=%s client_message_id=%s",
-                       reason, accepted.plugin_id, accepted.session_key, accepted.client_message_id)
+                       reason, accepted.plugin_id, accepted.session_key,
+                       accepted.client_message_id or accepted.notice_id)
         from gateway import session_events
         session_events.user_dropped(accepted.session_key, accepted.client_message_id, accepted.plugin_id, reason,
-                                    session_id=self._accepted_session_id(accepted))
+                                    session_id=self._accepted_session_id(accepted), notice_id=accepted.notice_id)
         return True
 
     def _drop_accepted_for_reset(self, session_key: str) -> None:
@@ -515,12 +540,12 @@ class GatewayPluginInjectionMixin:
         return spooled
 
     def _settle_unrouted(self, accepted: _AcceptedMessage) -> bool:
-        """The dispatch gave the message up: keep it for the next start when the gateway is stopping, else
-        drop it audibly. Always ``False``: it was not routed."""
+        """The dispatch gave the message up: keep it for the next start when the gateway is stopping (or
+        ``keep`` says so), else drop it audibly. Always ``False``: it was not routed."""
         accepted.handing_over = False
         if accepted.reset:
             self._drop_accepted(accepted, "reset")
-        elif not self._plugin_injection_accepting():
+        elif accepted.keep or not self._plugin_injection_accepting():
             self._spool_accepted(accepted)
         else:
             self._drop_accepted(accepted, accepted.drop_reason)
@@ -564,6 +589,7 @@ class GatewayPluginInjectionMixin:
         reply_to_message_id: Optional[str] = None,  # fork: werkbank-chat
         media_urls: Optional[list] = None, media_types: Optional[list] = None,  # fork: werkbank-chat
         as_command: bool = False,  # fork: werkbank-chat (WB-1256)
+        notice_id: Optional[str] = None,  # fork: WB-1845
         accepted: Optional[_AcceptedMessage] = None,  # fork: werkbank-chat (WB-1801)
     ) -> bool:
         """Route a plugin-triggered turn through the session's live adapter. ``reply_to_message_id``
@@ -591,7 +617,7 @@ class GatewayPluginInjectionMixin:
             return await self._dispatch_plugin_local_injection(
                 source, entry, content=content, plugin_id=plugin_id, plugin_home=plugin_home,
                 client_message_id=client_message_id, reply_to_message_id=reply_to_message_id,  # fork: werkbank-chat
-                media_urls=media_urls, media_types=media_types)  # fork: werkbank-chat
+                media_urls=media_urls, media_types=media_types, notice_id=notice_id)  # fork: werkbank-chat
         if not self._plugin_messaging_session_owned(session_key, plugin_home=plugin_home, plugin_id=plugin_id):
             return False
         if not self._plugin_injection_authorized(source, plugin_id=plugin_id, target=f"session={session_key}"):
@@ -618,6 +644,7 @@ class GatewayPluginInjectionMixin:
                 "gateway_session_key": session_key, "gateway_session_id": entry.session_id,
                 "gateway_session_strict": True,
                 **_client_message_id_meta(client_message_id),  # fork: werkbank-chat
+                **_notice_meta(notice_id),  # fork: WB-1845
                 **({"hermes_plugin_command": True} if as_command else {}),  # fork: werkbank-chat (WB-1256)
             },
         )
@@ -642,6 +669,7 @@ class GatewayPluginInjectionMixin:
                         content=content, plugin_id=plugin_id,
                         client_message_id=client_message_id, reply_to_message_id=reply_to_message_id,  # fork: werkbank-chat
                         media_urls=media_urls, media_types=media_types,  # fork: werkbank-chat
+                        notice_id=notice_id,  # fork: WB-1845
                         fallback_without_envelope=True)  # fork: werkbank-chat (WB-1801)
                     accepted.handing_over = False
                     return admitted
@@ -671,40 +699,87 @@ class GatewayPluginInjectionMixin:
         starts only while the lane is free, and until it holds the running slot no admission is claimed
         there (``SessionAuthority.in_process_starts``; from then on ``_classic_turn_holds`` parks the
         FIFO). While it waits, a human message may be admitted: then *admit* takes this one into the FIFO
-        behind it. A /stop leaves it waiting, a /new drops it (``_drop_accepted_for_reset``)."""
+        behind it. A /stop leaves it waiting, a /new drops it (``_drop_accepted_for_reset``).
+
+        WB-1845: a failed start is told to the sender by its client id (``user.dropped``), who sends it
+        again. A message without one has no such sender: it is started again here, at most
+        ``_START_ATTEMPTS`` times. A start that lost the lane to somebody else does not count, and at the
+        session cap it waits, at most ``_CAP_WAIT_LIMIT_S``, instead of being refused. Given up, a board
+        notice is dropped by its ``notice_id`` (the board opens its request again), a line without any id is
+        kept for the next gateway start; never both."""
+        import copy
         from gateway.session_automation import wake_route_envelope
         from gateway.session_events import taken_by_gateway
         session_key, plugin_id = accepted.session_key, accepted.plugin_id
+        resendable, clock = bool(accepted.client_message_id), asyncio.get_running_loop().time
+
+        def lane_free():
+            return self._in_process_lane_open(authority, adapter, session_key)
+
+        def at_cap():
+            return not resendable and self._active_session_limit_message(session_key) is not None
+
+        def lane_open():
+            return lane_free() and not at_cap()
+
+        def give_up(why):
+            accepted.keep = not accepted.notice_id
+            logger.warning("Plugin message injection given up: %s (%s): plugin=%s session=%s", why,
+                           accepted.drop_reason, plugin_id, session_key)
+            return False
+        started, failed = None, 0  # the event of the last failed start, how many of them count
+        capped_since = None  # since then nothing but the session cap has held it back
         while True:
             if accepted.reset or not self._is_accepted(accepted) or not self._plugin_injection_accepting():
                 return False
             entry = await self.async_session_store.lookup_by_session_key(session_key)
             if entry is None:
                 return False
-            if await asyncio.to_thread(wake_route_envelope, authority, entry) is not None:
+            fifo_open = await asyncio.to_thread(wake_route_envelope, authority, entry) is not None
+            if started is not None and taken_by_gateway(started):
+                return True  # the start given up on ran after all: never a second turn for it
+            if fifo_open:
                 admitted = await admit(entry.session_id)  # the route may have moved while this waited
                 if admitted is not None:
                     return admitted
             # No await from these checks to the adapter's session guard and the start mark.
-            if (self._is_accepted(accepted) and not accepted.reset and self._plugin_injection_accepting()
-                    and self._in_process_lane_open(authority, adapter, session_key)):
-                break
-            if self._is_accepted(accepted):
-                self._announce_accepted(accepted)
-            await asyncio.sleep(_LANE_RETRY_S)
-        event.metadata["gateway_session_id"] = entry.session_id
-        accepted.handing_over = True
-        try:
-            failure, _turn = await self._start_in_process_turn(authority, adapter, event, session_key)
-        except BaseException:
-            accepted.handing_over = taken_by_gateway(event)
-            raise
-        if failure is not None:
+            if not (self._is_accepted(accepted) and not accepted.reset and self._plugin_injection_accepting()
+                    and lane_open()):
+                if self._is_accepted(accepted):
+                    self._announce_accepted(accepted)
+                    if not (lane_free() and at_cap()):
+                        capped_since = None
+                    elif capped_since is None:
+                        capped_since = clock()
+                    elif clock() - capped_since >= _CAP_WAIT_LIMIT_S and not accepted.reset:
+                        accepted.drop_reason = "session_limit"
+                        return give_up("the session cap stayed reached")
+                await asyncio.sleep(_LANE_RETRY_S)
+                continue
+            capped_since = None
+            if failed >= _START_ATTEMPTS:
+                return give_up(f"{failed} starts failed")
+            started = copy.copy(event)  # a failed start leaves its marks on its own copy
+            started.metadata = {**event.metadata, "gateway_session_id": entry.session_id}
+            accepted.handing_over = True
+            try:
+                failure, _turn = await self._start_in_process_turn(authority, adapter, started, session_key)
+            except BaseException as exc:
+                accepted.handing_over = taken_by_gateway(started)
+                if resendable or accepted.handing_over or not isinstance(exc, Exception):
+                    raise
+                logger.warning("Plugin turn start failed: plugin=%s session=%s", plugin_id, session_key, exc_info=True)
+                failure = "error"
+            if failure is None:
+                logger.info("Plugin message injection dispatched in process: plugin=%s session=%s session_id=%s",
+                            plugin_id, session_key, entry.session_id)
+                return True
             accepted.drop_reason = failure
-            return False
-        logger.info("Plugin message injection dispatched in process: plugin=%s session=%s session_id=%s",
-                    plugin_id, session_key, entry.session_id)
-        return True
+            if resendable:
+                return False
+            accepted.handing_over = False
+            failed += failure != "not_started" or lane_open()  # else somebody else took the lane
+            await asyncio.sleep(_START_RETRY_S)
 
     def _in_process_lane_open(self, authority, adapter, session_key: str) -> bool:  # fork: werkbank-chat (WB-1844)
         """An in-process turn (a plugin message, a completion) may start on the route now. Sync: the caller
@@ -967,6 +1042,7 @@ class GatewayPluginInjectionMixin:
         reply_to_message_id: Optional[str] = None,  # fork: werkbank-chat (WB-1128/1148)
         media_urls: Optional[list] = None, media_types: Optional[list] = None,  # fork: werkbank-chat (WB-1174)
         fallback_without_envelope: bool = False,  # fork: werkbank-chat (WB-1801)
+        notice_id: Optional[str] = None,  # fork: WB-1845 — rides the descriptor like the client id
     ) -> Optional[bool]:
         """Under a session authority, commit the plugin turn into the session's durable FIFO as a
         trusted producer admission (the heartbeat / completion seam) instead of running it on the
@@ -996,6 +1072,7 @@ class GatewayPluginInjectionMixin:
             reply_anchor_override=reply_to_message_id,  # fork: werkbank-chat
             metadata={"gateway_session_key": session_key, "gateway_session_id": session_id,
                       "hermes_plugin_id": plugin_id, "hermes_plugin_injection": True,  # fork: werkbank-chat
+                      **_notice_meta(notice_id),  # fork: WB-1845
                       **_client_message_id_meta(client_message_id)},  # fork: werkbank-chat
         )
         with capture_lease(authority) as scope:  # captured bytes are held until commit or refusal

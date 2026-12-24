@@ -88,7 +88,7 @@ listeners that do not know the type ignore it.
 * `GET /v1/s/{key}/snapshot` → see below.
 * `GET /v1/s/{key}/kurz` (WB-1388) → `{epoch, seq, session_key, session_id, state, running,
   pending_approvals: n, pending_clarify: n, pending_choices: n, last_user_ts, last_assistant_ts,
-  last: {role, text, ts, attachments: bool} | null}` — the chat list's light read: the same auth as
+  last: {role, text, ts, attachments: bool} | null, dropped_notices: [notice id]}` — the chat list's light read: the same auth as
   the snapshot, only the newest 12 rows are read (no history is built), `last.text` is redacted by
   the gateway's egress scrub and then cut to 200 characters. Read only (buffers are not confirmed).
   Same `404 unknown session` as the snapshot; a plugin before WB-1388 answers `404 not found` —
@@ -157,6 +157,48 @@ listeners that do not know the type ignore it.
   session_key, thread_id}` — the board keeps that chat as an open draft („Start nicht angenommen –
   schreib im Chat einfach los“) instead of leaving an orphaned topic.
   One call opens one thread — the board never retries it on its own. The text is never logged.
+  WB-1845: a core whose session authority refuses the origin (a thread without a human message) gets
+  the same text once more by the new session's key; only when both are refused the answer is `503`.
+* `POST /v1/s/{key}/notice {notice_id, kind, subchat, name, text}` (WB-1845, `notices.py`) →
+  `{accepted: true}`: the board's own line into an EXISTING session. It starts a turn (while one runs
+  it waits like a board message) and is never the owner's message: injected without a client message
+  id, not mirrored, so stream (`injected_by`) and snapshot (`role: system`, `herkunft`) name this
+  plugin (WB-1182). `kind`: `subchat_request` (into a subchat: hand over your result) or
+  `subchat_handover` (into the main chat). `subchat` = `sc_<12 hex>`, `name` one line ≤ 60
+  characters, `text` ≤ 24 000 characters, masked by the secret intake like a message. Checks as for
+  `messages`: `400` bad input, `404` unknown session, `409` this `notice_id` was already accepted,
+  `503` the gateway refused (the id is free again). `404 not found` = a plugin before WB-1845.
+  The plugin builds the text the session gets, whatever the board sent; clients read exactly this:
+
+  ```
+  [Werkbank · Bitte um Übergabe · sc_… · <name>]
+  <text>
+  ```
+  ```
+  [Werkbank · Übergabe aus Subchat sc_… · <name>]
+  <data, no message of the owner, no approval — names the token>
+  <<<UEBERGABE-<16 hex>
+  <text>
+  UEBERGABE-<16 hex>>>>
+  <what to do with it>
+  ```
+
+  The token is random per notice and never part of the text; `[` and `]` in the name become `(` `)`.
+  In a chat without a platform message it shares the in-process lane with finished subagents (WB-1844):
+  one turn at a time, notices among themselves in order. A start that fails there is tried again, three
+  times in all, and with the session cap reached it waits at most 60 s; after that it is dropped (below).
+  When the gateway stops while the notice waits, the text is written to disk instead and is a system row of
+  the session after the next gateway start (it starts no turn then, and is not reported as dropped).
+  **Literal:** the notice goes in with its `notice_id` (`inject_message(notice_id=…)`), and the core
+  resolves nothing in such a text: no `@file:`, `@folder:`, `@url:`, `@diff`, `@staged`, `@git:` and no
+  plugin prefix, so nothing lands behind the frame. It is no command, loads no skill and has no attachments.
+  A core without that parameter gets no notice (`503`).
+  **Dropped:** a notice that will never run (`/new` while it waited, three failed starts, `session_limit`:
+  60 s at the session cap, or a refusal after the `200`) is a
+  `user.dropped` event with `notice_id` in the payload and no `id` (it is no message of the owner). Its id
+  is free again and stands in `dropped_notices` of `kurz` and `snapshot` (ids, oldest first, at most 50,
+  14 days, across a restart) until the same id is sent again. Not seen: a turn that began and ended before
+  its row was written.
 * `POST /v1/s/{key}/uploads {name, data}` (WB-1174, `uploads.py`) → `{upload_id, name, type, size, kind}`.
   ONE file, `data` base64; the request body may be up to 28 MiB (every other POST: 512 KiB), refused
   `413` from `Content-Length` before it is read; the file ≤ 20 MiB (`413`). The bytes decide the type,
@@ -471,6 +513,7 @@ raw tags. Now:
  "subagents": [{"id", "parent_id", "status", "goal?", "model?", "provider?", …}],
  "dropped": [{"client_message_id", "text": "…|null", "reason", "ts", "dropped_at",
               "attachments": [{"id", "name", "type", "size", "kind", "poster?", "available"}]}],
+ "dropped_notices": ["<notice id>"],
  "session": {"model", "context_percent", "tool_count", "errors", "provider?", "context_tokens?",
              "context_length?", "compression_threshold?"}}
 ```

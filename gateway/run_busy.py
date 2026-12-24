@@ -510,6 +510,7 @@ class GatewayBusySessionMixin:
         "gateway_session_id", "gateway_session_strict", "gateway_proven_session_id",
         "notification_category",
         "client_message_id",  # sender's own id: two Werkbank messages never share a slot  # fork: werkbank-chat
+        "hermes_notice_id",  # a notice is literal, what it would merge with is not  # fork: WB-1845
     )
 
     def _queue_or_replace_pending_event(self, session_key: str, event: MessageEvent) -> None:

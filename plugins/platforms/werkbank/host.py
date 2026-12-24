@@ -79,6 +79,7 @@ class GatewayHost:
                                                    "reply_to_message_id")      # WB-1148
         self.supports_media = accepts_kwarg(getattr(ctx, "inject_message", None), "media_urls")   # WB-1174
         self.supports_commands = accepts_kwarg(getattr(ctx, "inject_message", None), "as_command")  # WB-1256
+        self.supports_notices = accepts_kwarg(getattr(ctx, "inject_message", None), "notice_id")   # WB-1845
 
     # -- the live gateway -------------------------------------------------------------------------
     def owner(self) -> Any:
@@ -122,6 +123,16 @@ class GatewayHost:
             kwargs["reply_to_message_id"] = reply_to_message_id     # the core refuses anything else
         ok = self.ctx.inject_message(text, session_key=session_key, **kwargs)
         return bool(ok), self.supports_client_message_id
+
+    def notify(self, session_key: str, text: str, notice_id: str) -> bool:
+        """WB-1845: *text* as this plugin's OWN internal line into an existing session (``notices.py``):
+        no client message id, no mirror, so nothing can take it for the owner's message. It starts a turn;
+        while one runs it waits its turn like a board message. ``notice_id``: the core resolves nothing in
+        the text (it may quote another agent) and names the id when the notice will never run; refused
+        when this core does not know the parameter."""
+        if not self.supports_notices or not self.injection_possible():
+            return False
+        return bool(self.ctx.inject_message(text, session_key=session_key, notice_id=notice_id))
 
     def interrupt(self, session_key: str) -> Optional[bool]:
         if not self.supports_interrupt:
@@ -195,7 +206,11 @@ class GatewayHost:
         if not session_id or not session_key:
             raise NewSessionRefused(502, "Das neue Thema hat keine Sitzung bekommen.")
         try:
-            ok = bool(self.ctx.inject_message(text, origin=dest.to_dict()))
+            # WB-1845: under the session authority a plugin may continue a chat but not open one, so the
+            # origin of a thread without a human message is refused; its session exists now, and by key
+            # the same instruction takes the lane of a board message.
+            ok = (bool(self.ctx.inject_message(text, origin=dest.to_dict()))
+                  or bool(self.ctx.inject_message(text, session_key=session_key)))
         except Exception:
             ok = False
         if not ok:

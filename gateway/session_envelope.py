@@ -327,6 +327,8 @@ def restore_native(payload, runner=None):
         event.metadata.update(automation_display_metadata(envelope['automation']))
         from gateway.session_automation import automation_plugin_metadata  # fork: plugin producer (WB-1801)
         event.metadata.update(automation_plugin_metadata(envelope['automation']))
+        if 'hermes_notice_id' in event.metadata:  # WB-1845: no command, whatever it starts with
+            event.allow_gateway_control = False
     return event
 
 

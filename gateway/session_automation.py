@@ -445,7 +445,8 @@ def automation_display_metadata(metadata):
 # sender-chosen message id (WB-1127), the turn's reply anchor (WB-1128) rides the event, and their attachments
 # (WB-1174/1574/1639) are captured into the durable inputs store BEFORE admission (``capture_native_media``) and
 # committed as references, exactly as a native message's media. Validated here, restored by ``restore_native``.
-_PLUGIN_METADATA = frozenset({'hermes_plugin_id', 'hermes_plugin_injection', 'client_message_id'})
+_PLUGIN_METADATA = frozenset({'hermes_plugin_id', 'hermes_plugin_injection', 'client_message_id',
+                              'hermes_notice_id'})  # the last: WB-1845, run_plugin_injection.board_notice_id
 _PLUGIN_ID_LIMIT = 128
 _CLIENT_MESSAGE_ID_LIMIT = 200
 
@@ -460,7 +461,11 @@ def automation_plugin_descriptor(event):
             or not 0 < len(plugin_id) <= _PLUGIN_ID_LIMIT
             or cmid is not None and not (isinstance(cmid, str) and 0 < len(cmid) <= _CLIENT_MESSAGE_ID_LIMIT)):
         raise RuntimeStoreError('invalid_params')
-    descriptor = {'id': plugin_id, **({'client_message_id': cmid} if cmid else {})}
+    notice_id = metadata.get('hermes_notice_id')
+    if notice_id is not None and not (isinstance(notice_id, str) and 0 < len(notice_id) <= _CLIENT_MESSAGE_ID_LIMIT):
+        raise RuntimeStoreError('invalid_params')
+    descriptor = {'id': plugin_id, **({'client_message_id': cmid} if cmid else {}),
+                  **({'notice_id': notice_id} if notice_id else {})}
     anchor = event.reply_anchor_override
     if anchor is not None:
         if not isinstance(anchor, str) or len(anchor) > _CLIENT_MESSAGE_ID_LIMIT:
@@ -475,7 +480,13 @@ def automation_plugin_metadata(descriptor):
     if not isinstance(plugin, dict):
         return {}
     return {'hermes_plugin_id': plugin['id'], 'hermes_plugin_injection': True,
-            **({'client_message_id': plugin['client_message_id']} if plugin.get('client_message_id') else {})}
+            **({'client_message_id': plugin['client_message_id']} if plugin.get('client_message_id') else {}),
+            **({'hermes_notice_id': plugin['notice_id']} if plugin.get('notice_id') else {})}
+
+
+def admitted_notice_id(payload):  # fork: WB-1845
+    """The id of the plugin notice an admission row's payload holds, else ``None``."""
+    return automation_plugin_metadata(_descriptor(payload)).get('hermes_notice_id')
 
 
 def _plugin_media(event):
@@ -824,6 +835,8 @@ def restore_local_automation(authority, ref, row):
     event.metadata.update(automation_notification_metadata(descriptor))
     event.metadata.update(automation_display_metadata(descriptor))
     event.metadata.update(automation_plugin_metadata(descriptor))  # fork: plugin producer (WB-1801)
+    if 'hermes_notice_id' in event.metadata:  # WB-1845: no command, whatever it starts with
+        event.allow_gateway_control = False
     if (descriptor.get('plugin') or {}).get('reply_to') is not None:
         event.reply_anchor_override = descriptor['plugin']['reply_to']
     if descriptor.get('turn_author') is not None:
@@ -885,8 +898,10 @@ async def move_route_wakes(runner, session_key, old_session_id):
     """After the route rotated (/new, /reset, compression-exhaustion reset), carry the old owner's
     still-queued route wakes to the fresh session, as main's #114456 kept a parked internal wake
     across /new. Left behind, the old drain refuses them (``admission_conflict``) and they stay
-    queued forever. Completions pinned to the closed conversation are not moved (they fail closed,
-    #55578), nor anything behind an ``unknown`` head (the operator's to resume)."""
+    queued forever. A plugin's notice (WB-1845) ends with the conversation: it is cancelled and its plugin
+    told (``user.dropped``), as for a notice still waiting for its lane. Completions pinned to the closed
+    conversation are not moved (they fail closed, #55578), nor anything behind an ``unknown`` head (the
+    operator's to resume)."""
     from gateway.session_authorities import active_authority
     authority = active_authority(runner)
     entry = runner.session_store.lookup_by_session_key(session_key) if authority is not None else None
@@ -909,6 +924,15 @@ async def move_route_wakes(runner, session_key, old_session_id):
     actor = SessionActor('messaging-control', authority.profile_id, frozenset({'session:submit', 'session:control'}), 'reset')
     for row in rows:
         automation = row['payload'].get('native_text_v1', {}).get('automation', {})
+        if row['status'] == 'queued' and (notice_id := admitted_notice_id(row['payload'])):  # fork: WB-1845
+            try:
+                await authority.cancel_queued(actor, old, row['admission_id'])
+            except RuntimeStoreError:
+                continue  # claimed meanwhile: it runs where it is
+            from gateway import session_events
+            session_events.user_dropped(session_key, None, _descriptor(row['payload'])['plugin']['id'], 'reset',
+                                        session_id=entry.session_id, notice_id=notice_id)
+            continue
         identity = json.loads(row['request_id']) if automation and row['request_id'].startswith('[') else None
         if (row['status'] != 'queued' or row['principal_id'] != 'automation:' + session_key
                 or not isinstance(identity, list) or identity[:1] not in ([p] for p in _ROUTE_WAKE_PRODUCERS)):

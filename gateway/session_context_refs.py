@@ -61,7 +61,13 @@ async def turn_references(runner, event, source, session_key, text):
     (``TurnRunner._prepare_turn_message``), so ITS references are expanded and rebound for this
     execution, and the returned text, the stored user row, is ``text`` with the same attached
     context, as a typed turn stores it: later turns still read the content. A refused local turn
-    leaves its refusal on ``event`` for the prepare step to answer with."""
+    leaves its refusal on ``event`` for the prepare step to answer with.
+
+    A plugin's notice (WB-1845) is literal: it carries another agent's text, and loaded content would
+    land behind the frame that marks it as data."""
+    from gateway.run_plugin_injection import board_notice_id
+    if board_notice_id(event) is not None:
+        return text
     from gateway.session_cli_turn import cli_turn, rebind_api_text
     api_text = cli_turn(event.message_id).get('api_text')
     target = text if api_text is None else api_text
@@ -87,9 +93,10 @@ async def managed_turn_text(authority, row, policy):
     """``(text, refusal)`` for a managed worker's admitted text, expanded against the session's
     workspace. Built-in kinds only for a bypass session, which loads no plugins; the context length
     is the frozen policy's, never the profile file a bypass session must not read. ``None`` text means
-    the admitted text as committed."""
+    the admitted text as committed; a plugin's notice (WB-1845) always stays that way."""
+    from gateway.session_automation import admitted_notice_id
     text = (row.get('payload') or {}).get('text')
-    if not isinstance(text, str) or "@" not in text:
+    if not isinstance(text, str) or "@" not in text or admitted_notice_id(row['payload']):
         return None, None
     try:
         from agent.model_metadata import get_model_context_length_async
