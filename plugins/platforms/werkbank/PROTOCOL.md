@@ -88,7 +88,7 @@ listeners that do not know the type ignore it.
 * `GET /v1/s/{key}/snapshot` → see below.
 * `GET /v1/s/{key}/kurz` (WB-1388) → `{epoch, seq, session_key, session_id, state, running,
   pending_approvals: n, pending_clarify: n, pending_choices: n, last_user_ts, last_assistant_ts,
-  last: {role, text, ts, attachments: bool} | null}` — the chat list's light read: the same auth as
+  last: {role, text, ts, attachments: bool} | null, dropped_notices: [notice id]}` — the chat list's light read: the same auth as
   the snapshot, only the newest 12 rows are read (no history is built), `last.text` is redacted by
   the gateway's egress scrub and then cut to 200 characters. Read only (buffers are not confirmed).
   Same `404 unknown session` as the snapshot; a plugin before WB-1388 answers `404 not found` —
@@ -188,8 +188,15 @@ listeners that do not know the type ignore it.
   one turn at a time, notices among themselves in order. A start that fails there is tried again, three
   times in all; after that, and when the gateway stops while the notice waits, the text is written to
   disk and is a system row of the session after the next gateway start (it starts no turn then).
-  Limit: a notice still waiting when `/new` drops the session's queue is gone without an event
-  (`user.dropped` names only messages with a client id).
+  **Literal:** the notice goes in with its `notice_id` (`inject_message(notice_id=…)`), and the core
+  resolves nothing in such a text: no `@file:`, `@folder:`, `@url:`, `@diff`, `@staged`, `@git:` and no
+  plugin prefix, so nothing lands behind the frame. It is no command, loads no skill and has no attachments.
+  A core without that parameter gets no notice (`503`).
+  **Dropped:** a notice that will never run (`/new` while it waited, or a refusal after the `200`) is a
+  `user.dropped` event with `notice_id` in the payload and no `id` (it is no message of the owner). Its id
+  is free again and stands in `dropped_notices` of `kurz` and `snapshot` (ids, oldest first, at most 50,
+  14 days, across a restart) until the same id is sent again. Not seen: a turn that began and ended before
+  its row was written.
 * `POST /v1/s/{key}/uploads {name, data}` (WB-1174, `uploads.py`) → `{upload_id, name, type, size, kind}`.
   ONE file, `data` base64; the request body may be up to 28 MiB (every other POST: 512 KiB), refused
   `413` from `Content-Length` before it is read; the file ≤ 20 MiB (`413`). The bytes decide the type,
@@ -504,6 +511,7 @@ raw tags. Now:
  "subagents": [{"id", "parent_id", "status", "goal?", "model?", "provider?", …}],
  "dropped": [{"client_message_id", "text": "…|null", "reason", "ts", "dropped_at",
               "attachments": [{"id", "name", "type", "size", "kind", "poster?", "available"}]}],
+ "dropped_notices": ["<notice id>"],
  "session": {"model", "context_percent", "tool_count", "errors", "provider?", "context_tokens?",
              "context_length?", "compression_threshold?"}}
 ```

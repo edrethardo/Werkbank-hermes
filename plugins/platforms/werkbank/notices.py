@@ -11,7 +11,9 @@ Two kinds, both about a subchat (a side session the owner opened beside a projec
   frame is built HERE, whatever the board sent: a head line, the sentence that it is data and no
   approval, and the report between two lines that carry a random token of this one notice.
 
-The board's card reads exactly this frame (``hermes_view.js`` ``hvUebergabe``).
+The board's card reads exactly this frame (``hermes_view.js`` ``hvUebergabe``). The frame holds only
+because the core leaves a notice's text alone (``gateway/run_plugin_injection.py`` ``board_notice_id``):
+an ``@file:`` in the report would otherwise be loaded and appended behind it.
 """
 
 from __future__ import annotations

@@ -402,6 +402,7 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         media_urls: list[str] | None = None,  # fork: werkbank-chat
         media_types: list[str] | None = None,  # fork: werkbank-chat
         as_command: bool = False,  # fork: werkbank-chat (WB-1256)
+        notice_id: str | None = None,  # fork: WB-1845
     ) -> bool:
         """Queue *content* for a session (``session_key``) or a chat in this plugin's own profile
         (``origin``); ``True`` means a host accepted it. Contract: plugins_injection.py, plugin docs.
@@ -413,13 +414,17 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         at most 10) are attachments the turn gets like a photo or document sent in the chat: absolute
         paths of regular files under the plugin profile's ``cache/``. ``as_command`` (gateway
         ``session_key`` only, no media; WB-1256): *content* is the session owner's slash command; it
-        takes the owner's command path, its reply and pickers go to the session's event stream."""
+        takes the owner's command path, its reply and pickers go to the session's event stream.
+        ``notice_id`` (gateway ``session_key`` only, no other id, no media; WB-1845): *content* is the
+        plugin's own notice and may quote another agent: no ``@`` reference in it is resolved, and a
+        ``user.dropped`` session event names it when it will never run."""
         from hermes_cli.plugins_injection import inject_plugin_message
         return inject_plugin_message(self, content, role, session_key=session_key, origin=origin,
                                      client_message_id=client_message_id,  # fork: werkbank-chat
                                      reply_to_message_id=reply_to_message_id,  # fork: werkbank-chat
                                      media_urls=media_urls, media_types=media_types,  # fork: werkbank-chat
-                                     as_command=as_command)  # fork: werkbank-chat (WB-1256)
+                                     as_command=as_command,  # fork: werkbank-chat (WB-1256)
+                                     notice_id=notice_id)  # fork: WB-1845
 
     def interrupt_session(self, session_key: str) -> bool:  # fork: werkbank-chat
         """Stop the running turn of a messaging-gateway session the way ``/stop`` does.

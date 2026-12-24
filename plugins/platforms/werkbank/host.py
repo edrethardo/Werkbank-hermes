@@ -79,6 +79,7 @@ class GatewayHost:
                                                    "reply_to_message_id")      # WB-1148
         self.supports_media = accepts_kwarg(getattr(ctx, "inject_message", None), "media_urls")   # WB-1174
         self.supports_commands = accepts_kwarg(getattr(ctx, "inject_message", None), "as_command")  # WB-1256
+        self.supports_notices = accepts_kwarg(getattr(ctx, "inject_message", None), "notice_id")   # WB-1845
 
     # -- the live gateway -------------------------------------------------------------------------
     def owner(self) -> Any:
@@ -123,13 +124,15 @@ class GatewayHost:
         ok = self.ctx.inject_message(text, session_key=session_key, **kwargs)
         return bool(ok), self.supports_client_message_id
 
-    def notify(self, session_key: str, text: str) -> bool:
+    def notify(self, session_key: str, text: str, notice_id: str) -> bool:
         """WB-1845: *text* as this plugin's OWN internal line into an existing session (``notices.py``):
         no client message id, no mirror, so nothing can take it for the owner's message. It starts a turn;
-        while one runs it waits its turn like a board message."""
-        if not self.injection_possible():
+        while one runs it waits its turn like a board message. ``notice_id``: the core resolves nothing in
+        the text (it may quote another agent) and names the id when the notice will never run; refused
+        when this core does not know the parameter."""
+        if not self.supports_notices or not self.injection_possible():
             return False
-        return bool(self.ctx.inject_message(text, session_key=session_key))
+        return bool(self.ctx.inject_message(text, session_key=session_key, notice_id=notice_id))
 
     def interrupt(self, session_key: str) -> Optional[bool]:
         if not self.supports_interrupt:

@@ -22,10 +22,12 @@ class _Host(FakeHost):
     def __init__(self):
         super().__init__()
         self.notices: list = []
+        self.notice_ids: list = []
         self.notice_answer = True
 
-    def notify(self, session_key, text):
+    def notify(self, session_key, text, notice_id):
         self.notices.append((session_key, text))
+        self.notice_ids.append(notice_id)
         return self.notice_answer
 
 
@@ -119,17 +121,63 @@ def test_the_row_is_a_system_line_of_this_plugin(srv):
     assert not event["payload"].get("client_message_id")
 
 
+def _lost(srv):
+    return [call(srv.port, "GET", session_path(path), srv.key)[1]["dropped_notices"] for path in ("kurz", "snapshot")]
+
+
+def _drop(srv, seq, notice_id, origin="platforms/werkbank"):
+    srv.buffers.on_event(core_event(seq, "user.dropped", {"client_message_id": None, "notice_id": notice_id,
+                                                          "reason": "reset"}, origin=origin))
+
+
+def test_a_dropped_notice_is_named_until_it_is_sent_again(srv, tmp_path):
+    from plugins.platforms.werkbank import dropped
+    assert post(srv)[0] == 200 and post(srv, notice_id="n-2")[0] == 200
+    assert srv.host.notice_ids == ["n-1", "n-2"] and _lost(srv) == [[], []]
+    _drop(srv, 1, "n-1", origin="platforms/other")
+    assert _lost(srv) == [[], []] and post(srv)[0] == 409
+    _drop(srv, 2, "n-1")
+    assert _lost(srv) == [["n-1"], ["n-1"]]
+    assert dropped.Dropped(tmp_path).notices(KEY_SESSION) == ["n-1"]        # across a restart
+    snap = call(srv.port, "GET", session_path("snapshot"), srv.key)[1]
+    assert snap["dropped"] == [] and snap["messages"] == []                 # no message of the owner
+    assert post(srv)[0] == 200 and post(srv, notice_id="n-2")[0] == 409     # its id is free, only its
+    assert _lost(srv) == [[], []] and dropped.Dropped(tmp_path).notices(KEY_SESSION) == []
+
+
+def test_dropped_notices_are_bounded_and_age(tmp_path):
+    from plugins.platforms.werkbank import dropped
+    now = [1_000_000.0]
+    store = dropped.Dropped(tmp_path, clock=lambda: now[0])
+    for bad in (None, 5, "", "a b", "x" * 200):
+        store.drop_notice(KEY_SESSION, bad)
+    assert store.notices(KEY_SESSION) == []
+    for n in range(dropped.MAX_NOTICES + 3):
+        store.drop_notice(KEY_SESSION, f"n-{n}")
+    store.save(KEY_SESSION)
+    assert len(store.notices(KEY_SESSION)) == dropped.MAX_NOTICES and store.notices(KEY_SESSION)[0] == "n-3"
+    now[0] += dropped.MAX_AGE_S + 1
+    assert dropped.Dropped(tmp_path, clock=lambda: now[0]).notices(KEY_SESSION) == []
+
+
 # -- the gateway side (host.py) ---------------------------------------------------------------------
 
-def test_host_notify_injects_by_key_without_a_client_id(tmp_path, loop):  # noqa: F811
+def test_host_notify_injects_by_key_with_the_notice_id_and_no_client_id(tmp_path, loop):  # noqa: F811
     host, _adapter, _store, injected = _host(tmp_path, loop)
-    assert host.notify(KEY_SESSION, "Text") is True
-    assert injected == [("Text", {"session_key": KEY_SESSION})]
+    assert host.notify(KEY_SESSION, "Text", "n-1") is True
+    assert injected == [("Text", {"session_key": KEY_SESSION, "notice_id": "n-1"})]
 
 
 def test_host_notify_refuses_while_the_gateway_takes_nothing(tmp_path, loop):  # noqa: F811
     host, _adapter, _store, injected = _host(tmp_path, loop, running=False)
-    assert host.notify(KEY_SESSION, "Text") is False and injected == []
+    assert host.notify(KEY_SESSION, "Text", "n-1") is False and injected == []
+
+
+def test_a_core_that_would_resolve_the_text_gets_no_notice(tmp_path, loop):  # noqa: F811
+    host, _adapter, _store, injected = _host(tmp_path, loop)
+    host.ctx.inject_message = lambda content, role="user", *, session_key=None, origin=None: injected.append(content)
+    host.rebind(host.ctx)
+    assert host.notify(KEY_SESSION, "Text", "n-1") is False and injected == []
 
 
 def test_new_session_starts_by_key_when_the_origin_is_refused(tmp_path, loop):  # noqa: F811

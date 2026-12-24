@@ -14,6 +14,8 @@ device. Nothing of it has to live in a browser.
   shows it again with the reason ``error`` (it may have arrived).
 * An entry that was sent again, discarded or ran after all leaves its id behind (no text): a card still
   open on another device gets a 409 then, also after a restart, never a second turn.
+* ``drop_notice`` / ``notices`` — the board's own notices (WB-1845) that were dropped: ids only, the board
+  reads them in ``kurz`` and ``snapshot`` and lets the subchat hand over again.
 
 Bounded: ``MAX_ENTRIES`` and ``MAX_TEXT_BYTES`` per session (the oldest lose their text, a text is never
 cut), ``MAX_AGE_S``, ``MAX_SESSIONS``. No text and no key ever goes to a log line.
@@ -43,6 +45,7 @@ MAX_ENTRIES = 50                    # held messages of one session
 MAX_TEXT_BYTES = 1024 * 1024        # UTF-8 bytes of their texts together (one text is at most 800 KB)
 MAX_AGE_S = 14 * 24 * 3600
 MAX_SESSIONS = 64
+MAX_NOTICES = 50                    # ids of dropped notices of one session (WB-1845)
 MAX_GONE = 200                      # ids of a session that left (sent again, discarded), without text
 MAX_PENDING = 256                   # messages handed to the gateway whose text is kept in memory
 MAX_PENDING_CHARS = 8_000_000
@@ -62,6 +65,7 @@ class _Session:
     def __init__(self) -> None:
         self.items: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()   # id -> entry, oldest drop first
         self.gone: "OrderedDict[str, float]" = OrderedDict()             # id -> when it left
+        self.notices: "OrderedDict[str, float]" = OrderedDict()          # WB-1845: dropped notice id -> when
         self.touched = 0.0
 
     def leave(self, cmid: str, now: float) -> None:
@@ -143,6 +147,33 @@ class Dropped:
                     break
                 size -= _bytes(item["text"])
                 item["text"] = None
+
+    # -- the board's notices (WB-1845) ------------------------------------------------------------
+    def drop_notice(self, session_key: str, notice_id: Any) -> None:
+        """A notice that will never run: its id alone, the board has the text's author ask again. Memory
+        only (:meth:`save` follows)."""
+        if not isinstance(notice_id, str) or not _ID_RE.fullmatch(notice_id):
+            return
+        with self._lock:
+            session = self._sessions.setdefault(session_key, _Session())
+            session.notices.pop(notice_id, None)
+            session.notices[notice_id] = session.touched = self.clock()
+            while len(session.notices) > MAX_NOTICES:
+                session.notices.popitem(last=False)
+
+    def notice_sent(self, session_key: str, notice_id: str) -> None:
+        """The board sends *notice_id* (once more): it is not dropped any longer."""
+        with self._lock:
+            session = self._sessions.get(session_key)
+            if session is None or session.notices.pop(notice_id, None) is None:
+                return
+        self.save(session_key)
+
+    def notices(self, session_key: str) -> List[str]:
+        """The ids of the session's dropped notices, oldest first."""
+        with self._lock:
+            session = self._sessions.get(session_key)
+            return list(session.notices) if session else []
 
     # -- sent again -----------------------------------------------------------------------------
     def take(self, session_key: str, cmid: str) -> Tuple[str, int]:
@@ -237,7 +268,10 @@ class Dropped:
                     session.leave(cmid, now)
                 for cmid in stale:
                     del session.gone[cmid]
-                if old or stale:
+                notes = [n for n, at in session.notices.items() if now - at > MAX_AGE_S]
+                for notice_id in notes:
+                    del session.notices[notice_id]
+                if old or stale or notes:
                     changed.append(key)
         for key in changed:
             self.save(key)
@@ -270,10 +304,11 @@ class Dropped:
                         del self._sessions[key]
                 session = self._sessions.get(session_key)
                 data = None
-                if session is not None and (session.items or session.gone):
+                if session is not None and (session.items or session.gone or session.notices):
                     data = json.dumps({"v": 1, "session_key": session_key, "touched": session.touched,
                                        "items": [{"id": c, **e} for c, e in session.items.items()],
-                                       "gone": list(session.gone.items())}).encode("ascii")
+                                       "gone": list(session.gone.items()),
+                                       "notices": list(session.notices.items())}).encode("ascii")
                 elif session is not None:
                     del self._sessions[session_key]
             try:
@@ -350,4 +385,7 @@ class Dropped:
         for cmid, at in data["gone"]:
             if isinstance(cmid, str):
                 session.gone[cmid] = _number(at)
+        for notice_id, at in data.get("notices") or []:          # WB-1845: a file before it has none
+            if isinstance(notice_id, str) and _ID_RE.fullmatch(notice_id):
+                session.notices[notice_id] = _number(at)
         return data["session_key"], session

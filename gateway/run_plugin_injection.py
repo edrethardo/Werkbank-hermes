@@ -49,6 +49,7 @@ class _AcceptedMessage:  # fork: werkbank-chat (WB-1801)
     client_message_id: Optional[str] = None
     media_urls: Optional[list] = None
     media_types: Optional[list] = None
+    notice_id: Optional[str] = None  # WB-1845: the plugin's own notice, named when it is dropped
     source: Any = None
     handing_over: bool = False  # an admission or an adapter start is in flight: its outcome decides
     reset: bool = False         # /new came during that hand-over
@@ -169,6 +170,22 @@ def _client_message_id_meta(client_message_id: Optional[str]) -> dict:  # fork: 
     return {"client_message_id": client_message_id} if client_message_id else {}  # fork: werkbank-chat
 
 
+NOTICE_KEY = "hermes_notice_id"  # fork: WB-1845 — in the event metadata
+
+
+def _notice_meta(notice_id: Optional[str]) -> dict:  # fork: WB-1845
+    return {NOTICE_KEY: notice_id} if notice_id else {}
+
+
+def board_notice_id(event: Any) -> Optional[str]:  # fork: WB-1845
+    """The id of the plugin notice *event* carries (``inject_message(notice_id=…)``), else ``None``.
+
+    A notice may hold another agent's text, framed as data by the plugin: whatever would act on its words
+    or load what they name (``@`` references) must leave it exactly as it is."""
+    notice_id = (getattr(event, "metadata", None) or {}).get(NOTICE_KEY)
+    return notice_id if injecting_plugin(event) and isinstance(notice_id, str) and notice_id else None
+
+
 def injecting_plugin(event: Any) -> Optional[str]:  # fork: werkbank-chat (WB-1182)
     """The id of the plugin that injected *event* (``PluginContext.inject_message``), else ``None``.
 
@@ -242,6 +259,7 @@ class GatewayPluginInjectionMixin:
         reply_to_message_id: Optional[str] = None,  # fork: werkbank-chat
         media_urls: Optional[list] = None, media_types: Optional[list] = None,  # fork: werkbank-chat
         as_command: bool = False,  # fork: werkbank-chat (WB-1256)
+        notice_id: Optional[str] = None,  # fork: WB-1845 — ``session_key`` only
         keyless: bool = False, calling_session_key: str = "",
     ) -> bool:
         """Schedule a plugin-triggered turn on the live gateway loop (thread-safe).
@@ -288,9 +306,10 @@ class GatewayPluginInjectionMixin:
             target = f"session={session_key}"
             accepted = None if as_command else self._accept_plugin_message(  # fork: werkbank-chat (WB-1801)
                 session_key, content=content, plugin_id=plugin_id, client_message_id=client_message_id,
-                media_urls=media_urls, media_types=media_types)
+                media_urls=media_urls, media_types=media_types, notice_id=notice_id)
             coro = self._dispatch_plugin_message_injection(
                 session_key=session_key, content=content, plugin_id=plugin_id, plugin_home=plugin_home,
+                **({"notice_id": notice_id} if notice_id else {}),  # fork: WB-1845
                 client_message_id=client_message_id,  # fork: werkbank-chat
                 reply_to_message_id=reply_to_message_id,  # fork: werkbank-chat
                 media_urls=media_urls, media_types=media_types,  # fork: werkbank-chat
@@ -434,10 +453,11 @@ class GatewayPluginInjectionMixin:
 
     def _accept_plugin_message(self, session_key: str, *, content: str, plugin_id: str,
                                client_message_id: Optional[str] = None, media_urls: Optional[list] = None,
-                               media_types: Optional[list] = None, **_ignored: Any) -> _AcceptedMessage:
+                               media_types: Optional[list] = None, notice_id: Optional[str] = None,
+                               **_ignored: Any) -> _AcceptedMessage:
         """Register a message before the plugin is told ``True`` for it (any thread)."""
         accepted = _AcceptedMessage(next(_ACCEPTED_SEQ), session_key, content, plugin_id, client_message_id,
-                                    media_urls, media_types)
+                                    media_urls, media_types, notice_id)
         self.__dict__.setdefault("_accepted_plugin_messages", {})[accepted.seq] = accepted
         return accepted
 
@@ -477,10 +497,11 @@ class GatewayPluginInjectionMixin:
         if not self._settle_accepted(accepted):
             return False
         logger.warning("Plugin message injection dropped (%s): plugin=%s session=%s client_message_id=%s",
-                       reason, accepted.plugin_id, accepted.session_key, accepted.client_message_id)
+                       reason, accepted.plugin_id, accepted.session_key,
+                       accepted.client_message_id or accepted.notice_id)
         from gateway import session_events
         session_events.user_dropped(accepted.session_key, accepted.client_message_id, accepted.plugin_id, reason,
-                                    session_id=self._accepted_session_id(accepted))
+                                    session_id=self._accepted_session_id(accepted), notice_id=accepted.notice_id)
         return True
 
     def _drop_accepted_for_reset(self, session_key: str) -> None:
@@ -567,6 +588,7 @@ class GatewayPluginInjectionMixin:
         reply_to_message_id: Optional[str] = None,  # fork: werkbank-chat
         media_urls: Optional[list] = None, media_types: Optional[list] = None,  # fork: werkbank-chat
         as_command: bool = False,  # fork: werkbank-chat (WB-1256)
+        notice_id: Optional[str] = None,  # fork: WB-1845
         accepted: Optional[_AcceptedMessage] = None,  # fork: werkbank-chat (WB-1801)
     ) -> bool:
         """Route a plugin-triggered turn through the session's live adapter. ``reply_to_message_id``
@@ -594,7 +616,7 @@ class GatewayPluginInjectionMixin:
             return await self._dispatch_plugin_local_injection(
                 source, entry, content=content, plugin_id=plugin_id, plugin_home=plugin_home,
                 client_message_id=client_message_id, reply_to_message_id=reply_to_message_id,  # fork: werkbank-chat
-                media_urls=media_urls, media_types=media_types)  # fork: werkbank-chat
+                media_urls=media_urls, media_types=media_types, notice_id=notice_id)  # fork: werkbank-chat
         if not self._plugin_messaging_session_owned(session_key, plugin_home=plugin_home, plugin_id=plugin_id):
             return False
         if not self._plugin_injection_authorized(source, plugin_id=plugin_id, target=f"session={session_key}"):
@@ -621,6 +643,7 @@ class GatewayPluginInjectionMixin:
                 "gateway_session_key": session_key, "gateway_session_id": entry.session_id,
                 "gateway_session_strict": True,
                 **_client_message_id_meta(client_message_id),  # fork: werkbank-chat
+                **_notice_meta(notice_id),  # fork: WB-1845
                 **({"hermes_plugin_command": True} if as_command else {}),  # fork: werkbank-chat (WB-1256)
             },
         )
@@ -645,6 +668,7 @@ class GatewayPluginInjectionMixin:
                         content=content, plugin_id=plugin_id,
                         client_message_id=client_message_id, reply_to_message_id=reply_to_message_id,  # fork: werkbank-chat
                         media_urls=media_urls, media_types=media_types,  # fork: werkbank-chat
+                        notice_id=notice_id,  # fork: WB-1845
                         fallback_without_envelope=True)  # fork: werkbank-chat (WB-1801)
                     accepted.handing_over = False
                     return admitted
@@ -998,6 +1022,7 @@ class GatewayPluginInjectionMixin:
         reply_to_message_id: Optional[str] = None,  # fork: werkbank-chat (WB-1128/1148)
         media_urls: Optional[list] = None, media_types: Optional[list] = None,  # fork: werkbank-chat (WB-1174)
         fallback_without_envelope: bool = False,  # fork: werkbank-chat (WB-1801)
+        notice_id: Optional[str] = None,  # fork: WB-1845 — rides the descriptor like the client id
     ) -> Optional[bool]:
         """Under a session authority, commit the plugin turn into the session's durable FIFO as a
         trusted producer admission (the heartbeat / completion seam) instead of running it on the
@@ -1027,6 +1052,7 @@ class GatewayPluginInjectionMixin:
             reply_anchor_override=reply_to_message_id,  # fork: werkbank-chat
             metadata={"gateway_session_key": session_key, "gateway_session_id": session_id,
                       "hermes_plugin_id": plugin_id, "hermes_plugin_injection": True,  # fork: werkbank-chat
+                      **_notice_meta(notice_id),  # fork: WB-1845
                       **_client_message_id_meta(client_message_id)},  # fork: werkbank-chat
         )
         with capture_lease(authority) as scope:  # captured bytes are held until commit or refusal

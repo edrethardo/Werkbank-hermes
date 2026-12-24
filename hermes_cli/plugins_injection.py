@@ -65,8 +65,15 @@ def inject_plugin_message(
     reply_to_message_id: Optional[str] = None,  # fork: werkbank-chat
     media_urls: Optional[list] = None, media_types: Optional[list] = None,  # fork: werkbank-chat
     as_command: bool = False,  # fork: werkbank-chat (WB-1256)
+    notice_id: Optional[str] = None,  # fork: WB-1845
 ) -> bool:
     manager = ctx._manager
+    if notice_id is not None and (  # fork: WB-1845 — only the gateway keeps a notice's text literal
+            not session_key or origin is not None or as_command or client_message_id is not None
+            or media_urls or media_types or role != "user" or manager._cli_ref is not None
+            or not _valid_client_message_id(notice_id)):
+        logger.warning("inject_message: notice_id needs a gateway session_key, a user text, no other id, no media")
+        return False
     if as_command and (origin is not None or not session_key or media_urls or media_types  # fork: werkbank-chat
                        or role != "user"):  # fork: werkbank-chat
         logger.warning("inject_message: as_command needs a gateway session_key, a user text, no media")  # fork: werkbank-chat
@@ -111,7 +118,8 @@ def inject_plugin_message(
     # session_key; a miss falls through so a co-resident messaging gateway
     # still receives its own keys. An exception fails closed — do not also
     # hand the same text to the gateway.
-    if session_key and manager.has_tui_message_injector and not media and not as_command:  # fork: werkbank-chat — TUI takes no media
+    if (session_key and manager.has_tui_message_injector and not media and not as_command  # fork: werkbank-chat — TUI takes no media
+            and notice_id is None):  # fork: WB-1845
         try:
             if manager.inject_tui_message(session_key=session_key, content=msg, plugin_id=ctx.plugin_id,
                                           plugin_home=manager.home_path):  # fork: werkbank-chat
@@ -141,6 +149,8 @@ def inject_plugin_message(
         target["media_urls"], target["media_types"] = real_media, list(media_types)  # fork: werkbank-chat
     if as_command:  # fork: werkbank-chat (WB-1256)
         target["as_command"] = True  # fork: werkbank-chat
+    if notice_id is not None:  # fork: WB-1845
+        target["notice_id"] = notice_id
     try:
         return bool(manager.inject_gateway_message(**target, content=msg, plugin_id=ctx.plugin_id))
     except Exception:

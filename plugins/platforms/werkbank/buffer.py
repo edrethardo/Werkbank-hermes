@@ -381,6 +381,7 @@ class Buffers:
                 # WB-1825: kept also when the chat left the ring buffers or the gateway is stopping, and
                 # before the id is free (below): a resend finds the entry
                 self.dropped.drop(key, cmid, payload.get("reason"))
+                self.dropped.drop_notice(key, payload.get("notice_id"))                 # WB-1845
             if self.uploads is not None and own and type_ == "user.dropped" and isinstance(cmid, str) and cmid:
                 self.uploads.release(key, cmid)          # WB-1801: also for a chat without a ring buffer
             buf = self._sessions.get(key)
@@ -417,6 +418,7 @@ class Buffers:
                 origin = "werkbank"          # the board's name for itself (hermes_view.js HV_ORIGINS)
             if type_ == "user.dropped" and event.get("origin") == self.plugin_id:     # WB-1801
                 self._dropped(buf, payload.get("client_message_id"))
+                self._dropped(buf, payload.get("notice_id"))         # WB-1845: free for the same notice again
             self._track(buf, type_, id_, event.get("parent_id"), payload)
             if type_ == "approval.request" and not payload.get("subagent_id"):
                 sub = self._subagent_of(buf, payload.get("child_session_id"))

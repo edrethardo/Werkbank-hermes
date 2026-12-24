@@ -389,6 +389,7 @@ def _handler(app: WerkbankServer):
                         app.dropped.ran(key, [m.get("client_message_id") for m in body.get("messages") or []
                                               if m.get("db_id") is not None])
                         body["dropped"] = app.dropped.public(key, app.uploads)
+                        body["dropped_notices"] = app.dropped.notices(key)      # WB-1845
                     if app.uploads is not None:
                         for message in body.get("messages") or []:
                             found = app.uploads.attachments(key, message.get("client_message_id"))
@@ -409,6 +410,8 @@ def _handler(app: WerkbankServer):
                     if body is None:
                         return self._refuse(404, "unknown session", "Diese Sitzung ist nicht (mehr) aufgelöst.")
                     body["pending_root"] = rootfreigabe_mod.register().offen_zahl(key)   # fork: WB-1486
+                    if app.dropped is not None:
+                        body["dropped_notices"] = app.dropped.notices(key)      # WB-1845
                     return self._json(200, body)
                 if len(what) == 2 and what[0] == "root":         # fork: WB-1486: one root request
                     antrag = rootfreigabe_mod.register().get(key, urllib.parse.unquote(what[1]))
@@ -970,8 +973,10 @@ def _handler(app: WerkbankServer):
             if not app.buffers.accept_id(key, notice_id, awaits_event=False):
                 return self._refuse(409, "duplicate", "Dieser Hinweis wurde schon angenommen.", accepted=False)
             text, _masked = _secret_intake(key, text)
+            if app.dropped is not None:      # before the inject: the next drop can be faster than its answer
+                app.dropped.notice_sent(key, notice_id)
             try:
-                accepted = bool(app.host.notify(key, notices_mod.frame(kind, subchat, name, text)))
+                accepted = bool(app.host.notify(key, notices_mod.frame(kind, subchat, name, text), notice_id))
             except Exception:
                 accepted = False
             if not accepted:
