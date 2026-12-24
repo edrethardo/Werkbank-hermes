@@ -553,8 +553,10 @@ class GatewayTurnPersistenceMixin:
         }
         if prepared.persist_user_display_kind:
             _user_entry["display_kind"] = prepared.persist_user_display_kind
+        from gateway.notice_in_process import notice_row_metadata  # fork: werkbank-chat (WB-1844)
         from gateway.response_filters import persisted_user_metadata_for_event
         display_metadata = {**({"gateway_input_owner": prepared.persistence_owner} if prepared.persistence_owner else {}),
+                            **notice_row_metadata(event),  # fork: werkbank-chat (WB-1844)
                             **persisted_user_metadata_for_event(event)}
         if display_metadata:
             _user_entry["display_metadata"] = display_metadata

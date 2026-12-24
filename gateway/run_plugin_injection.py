@@ -674,7 +674,6 @@ class GatewayPluginInjectionMixin:
         behind it. A /stop leaves it waiting, a /new drops it (``_drop_accepted_for_reset``)."""
         from gateway.session_automation import wake_route_envelope
         from gateway.session_events import taken_by_gateway
-        from gateway.session_ingress_burst import holds_busy_burst
         session_key, plugin_id = accepted.session_key, accepted.plugin_id
         while True:
             if accepted.reset or not self._is_accepted(accepted) or not self._plugin_injection_accepting():
@@ -687,32 +686,48 @@ class GatewayPluginInjectionMixin:
                 if admitted is not None:
                     return admitted
             # No await from these checks to the adapter's session guard and the start mark.
-            if session_key in adapter._active_sessions:
-                adapter._heal_stale_session_lock(session_key)
-            if (session_key not in adapter._active_sessions and not holds_busy_burst(adapter, session_key)
-                    and self._is_accepted(accepted) and not accepted.reset and self._plugin_injection_accepting()
-                    and authority.in_process_lane_free(session_key)):
+            if (self._is_accepted(accepted) and not accepted.reset and self._plugin_injection_accepting()
+                    and self._in_process_lane_open(authority, adapter, session_key)):
                 break
             if self._is_accepted(accepted):
                 self._announce_accepted(accepted)
             await asyncio.sleep(_LANE_RETRY_S)
         event.metadata["gateway_session_id"] = entry.session_id
         accepted.handing_over = True
-        authority.in_process_starts.add(session_key)
         try:
-            await adapter.handle_message(event)
-            failure = await self._await_plugin_turn_start(adapter, event, session_key)
+            failure, _turn = await self._start_in_process_turn(authority, adapter, event, session_key)
         except BaseException:
             accepted.handing_over = taken_by_gateway(event)
             raise
-        finally:
-            authority.in_process_starts.discard(session_key)
         if failure is not None:
             accepted.drop_reason = failure
             return False
         logger.info("Plugin message injection dispatched in process: plugin=%s session=%s session_id=%s",
                     plugin_id, session_key, entry.session_id)
         return True
+
+    def _in_process_lane_open(self, authority, adapter, session_key: str) -> bool:  # fork: werkbank-chat (WB-1844)
+        """An in-process turn (a plugin message, a completion) may start on the route now. Sync: the caller
+        enters ``_start_in_process_turn`` with no await after this answer."""
+        from gateway.session_ingress_burst import holds_busy_burst
+        if session_key in adapter._active_sessions:
+            adapter._heal_stale_session_lock(session_key)
+        return (session_key not in adapter._active_sessions and not holds_busy_burst(adapter, session_key)
+                and authority.in_process_lane_free(session_key))
+
+    async def _start_in_process_turn(  # fork: werkbank-chat (WB-1844)
+        self, authority, adapter, event: MessageEvent, session_key: str,
+    ) -> tuple[Optional[str], Optional[asyncio.Task]]:
+        """Start *event*'s turn beside the FIFO, which claims nothing on the route until the turn holds the
+        running slot. ``None`` once the gateway took it, else the reason it never will; and the task that
+        runs the turn (None when it is already gone)."""
+        authority.in_process_starts.add(session_key)
+        try:
+            await adapter.handle_message(event)
+            task = adapter._session_tasks.get(session_key)
+            return await self._await_plugin_turn_start(adapter, event, session_key), task
+        finally:
+            authority.in_process_starts.discard(session_key)
 
     async def _await_plugin_turn_start(  # fork: werkbank-chat (WB-1801)
         self, adapter, event: MessageEvent, session_key: str,

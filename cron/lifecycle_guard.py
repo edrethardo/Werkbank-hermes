@@ -503,10 +503,12 @@ _MAX_LIFECYCLE_SCAN_REMOTE_READS = 64
 class _LifecycleScanBudget:
     """Shared work budget for one complete referenced-script walk. ``refusal`` records why the walk
     failed closed for a reason other than a lifecycle command (budget, size, device, live SQLite,
-    cloud placeholder) so the caller can tell the model the real reason (#113944)."""
+    cloud placeholder) so the caller can tell the model the real reason (#113944). ``leftover`` is the
+    refusal of a leftover the walk looks at last; it stands if the walk crashes before (WB-1837)."""
 
     __slots__ = (
         "bytes_remaining",
+        "leftover",
         "lines_remaining",
         "paths_remaining",
         "refusal",
@@ -521,6 +523,7 @@ class _LifecycleScanBudget:
         self.paths_remaining = _MAX_LIFECYCLE_SCAN_PATHS
         self.remote_reads_remaining = _MAX_LIFECYCLE_SCAN_REMOTE_READS
         self.refusal: Optional[str] = None
+        self.leftover: Optional[str] = None
         self.scanned_bodies: set[str] = set()
 
     def charge_text(self, text: str, *, written_body: bool = False) -> bool:
@@ -1202,6 +1205,11 @@ _DIRECTORY_CHANGERS = frozenset({"cd", "pushd", "popd"})
 _UNKNOWN_DIRECTORY_MARKERS = ("$", "`", "*", "?", "[")
 # Directories an executed relative script may be resolved against; more fails closed.
 _MAX_DIRECTORY_ANCHORS = 16
+# Part of every refusal below: an absolute path needs no working directory, so it can be scanned.
+_ABSOLUTE_PATH_HINT = "Call the script by its absolute path, without a `cd` before it"
+# What shlex leaves of nested quotes (`)/..`) or of a redirection (`>/dev/null`) where a command
+# would stand. Decides only the wording and the order of refusals, never the verdict.
+_LEFTOVER_RE = re.compile(r"\)|[0-9]*>")
 
 
 class _UnanchoredReference:
@@ -1277,17 +1285,26 @@ def _anchored_references(
         yield _UnanchoredReference(
             candidate,
             f"`{candidate}` runs after too many possible working directories "
-            f"(more than {_MAX_DIRECTORY_ANCHORS} `cd` targets)",
+            f"(more than {_MAX_DIRECTORY_ANCHORS} `cd` targets). {_ABSOLUTE_PATH_HINT}",
         )
         return
     resolved = [p for anchor in anchors for p in _resolved_or_nothing(candidate, anchor)]
     yield from resolved
-    if unknown and not any(_path_exists(p) for p in resolved):
+    if not unknown or any(_path_exists(p) for p in resolved):
+        return
+    if _LEFTOVER_RE.match(candidate):
         yield _UnanchoredReference(
             candidate,
-            f"`{candidate}` runs after a `cd` to a directory the guard cannot determine and "
-            "exists in none of the known directories",
+            f"the guard cannot read the line around `{candidate}` (quotes inside quotes, or a redirection where "
+            "a command could stand) well enough to rule out a script in it. Split it into simpler commands, "
+            "or move it in front of the `cd`",
         )
+        return
+    yield _UnanchoredReference(
+        candidate,
+        f"`{candidate}` runs after a `cd` to a directory the guard cannot determine and "
+        f"exists in none of the known directories. {_ABSOLUTE_PATH_HINT}",
+    )
 
 
 def _iter_referenced_shell_scripts(
@@ -1397,13 +1414,19 @@ def _collect_heredoc_written_scripts(
     return written
 
 
+def _is_leftover(reference: Path | _UnanchoredReference) -> bool:
+    return isinstance(reference, _UnanchoredReference) and bool(_LEFTOVER_RE.match(reference.candidate))
+
+
 def _walk_candidates(
     command: str, walk_command: str, cwd: Optional[str], executed: bool,
 ) -> list[tuple[Union[Path, _UnanchoredReference], bool]]:
     """Referenced-script candidates: executed-view paths first, then paths only mentioned in masked
     bodies. A heredoc body written to a candidate path is that script's text (see the walk); a body
-    that is only written stays documentation (#88336)."""
-    candidates = [(path, executed) for path in _iter_referenced_shell_scripts(walk_command, cwd=cwd)]
+    that is only written stays documentation (#88336). Leftovers of the tokenizer come after the
+    other executed ones, so that a refusal names a script when there is one."""
+    references = sorted(_iter_referenced_shell_scripts(walk_command, cwd=cwd), key=_is_leftover)
+    candidates = [(path, executed) for path in references]
     if walk_command != command:
         candidates += [(path, False) for path in _iter_referenced_shell_scripts(command, cwd=cwd)]
     return candidates
@@ -1617,7 +1640,11 @@ def _contains_unsafe_gateway_action(
     # `/x/restart.sh` to os.system() executes it. Only the fail-closed verdicts (cloud placeholder,
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
-    for script_path, candidate_executed in _walk_candidates(command, walk_command, cwd, executed):
+    candidates = _walk_candidates(command, walk_command, cwd, executed)
+    if budget.leftover is None:
+        budget.leftover = next((ref.reason for ref, runs in candidates
+                                if runs and isinstance(ref, _UnanchoredReference) and _is_leftover(ref)), None)
+    for script_path, candidate_executed in candidates:
         if isinstance(script_path, _UnanchoredReference):  # fork: WB-1742
             # An executed relative script after an unknown `cd` (or too many): fail closed. A
             # mere mention (masked heredoc body) has nothing to scan.
@@ -1709,13 +1736,16 @@ def scan_gateway_lifecycle(
             exc_info=True,
         )
         try:
-            return _direct_lifecycle_scan(command) or (
+            if _direct_lifecycle_scan(command) or (
                 gateway_pid is not None and _targets_gateway_pid(command, gateway_pid)
-            ), None
+            ):
+                return True, None
+            return budget.leftover is not None, budget.leftover
         except Exception:
             # If even the data-argument masker fails, fall to raw regex + submit scan: stay total.
-            return (contains_gateway_lifecycle_command(command)
-                    or contains_launchctl_submit_command(command)), None
+            if contains_gateway_lifecycle_command(command) or contains_launchctl_submit_command(command):
+                return True, None
+            return budget.leftover is not None, budget.leftover
 
 
 def contains_gateway_lifecycle_command_or_referenced_script(

@@ -73,6 +73,10 @@ _COMPLETION_INJECTION_RETRY_MAX_DELAY = 60
 # Drain retries of a refused watch event follow the same bounded-backoff policy, keyed to the
 # 2 s drain cadence instead of the watcher's check interval (#140899).
 _WATCH_INJECTION_RETRY_BASE_DELAY = 4.0
+# fork: werkbank-chat (WB-1844), see gateway/notice_in_process.py: how often waiting process completions look
+# at a busy in-process lane, how long one pass of the async watcher waits for the transcript rows of all
+# turns it started, and at most for an ordinary admission.
+_IN_PROCESS_LANE_RETRY_S, _IN_PROCESS_START_GRACE_S, _ADMISSION_LIMIT_S = 1.0, 5.0, 30.0
 
 
 def _refusal_retry_at(step: int) -> float:
@@ -897,6 +901,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         gateway route or a refused notice pinned to a permanently-gone session (``_watch_pin_gone``).
         Not transactional: a crash after acceptance can replay (at-least-once).
         """
+        from gateway.notice_in_process import TurnEndedWithoutRow  # fork: WB-1844
         from gateway.session_detached import follow_detached_pin
         from gateway.session_local_recovery import restore_completion_route
         from gateway.wake import WakeNotAccepted, adapter_supports_push, admit_internal_event
@@ -966,10 +971,16 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             from gateway.session_authorities import active_authority
             authority = active_authority(self)
             if authority is not None:
-                from gateway.session_automation import admit_process_notice
+                from gateway.notice_in_process import IN_PROCESS_NOTICE_TYPES, start_notice  # fork: WB-1844
+                from gateway.session_automation import MissingRouteEnvelope, admit_process_notice
                 from hermes_state_runtime import RuntimeStoreError
                 try:
-                    await admit_process_notice(self, authority, adapter, synth_event, evt)
+                    try:
+                        await admit_process_notice(self, authority, adapter, synth_event, evt)
+                    except MissingRouteEnvelope:  # fork: werkbank-chat (WB-1844) — no await before the start
+                        if evt.get("type") not in IN_PROCESS_NOTICE_TYPES:
+                            raise
+                        await start_notice(self, authority, adapter, synth_event, evt)
                 except RuntimeStoreError as exc:
                     raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
             else:
@@ -990,6 +1001,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # Durable callers refund the claim; ordinary watch callers just requeue.
             if raise_not_accepted:
                 raise
+            return False
+        except TurnEndedWithoutRow as e:  # fork: werkbank-chat (WB-1844)
+            logger.error("Watch notification injection error: %s", e)
+            if raise_not_accepted:
+                raise  # the caller counts it: an attempt is spent, whether or not the ledger holds a row
             return False
         except Exception as e:
             logger.error("Watch notification injection error: %s", e)
@@ -1254,6 +1270,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
         True means adapter admission, not model execution; None means deduplicated or
         terminal. False remains retryable. Claims are settled together for every sibling.
+        fork (WB-1844): ``TurnEndedWithoutRow`` passes through, its claims released and the attempt spent.
         """
         scope = await completion_event_scope_or_refuse(self, evt, "completion notification")
         if scope is None:
@@ -1281,8 +1298,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if not claim.proceed:
                 return claim.early_result
             if getattr(self, 'session_authority', None) is not None:
-                from gateway.session_automation import completion_admission
-                if completion_admission(self, evt) is not None:
+                from gateway.session_automation import completion_admitted
+                if await completion_admitted(self, evt):
                     accepted = True  # Lost ACK: finish durable claims, never infer again.
                     return True
             if identity is not None:
@@ -1372,15 +1389,28 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         delivered: Optional[bool] = False
         try:
             await asyncio.sleep(self._completion_notification_batch_window)
+            # fork: werkbank-chat (WB-1844) — a chat without a platform message has no FIFO to hold the batch
+            # behind its running turn: it stays open here, and what finishes meanwhile joins it.
+            from gateway.notice_in_process import TurnEndedWithoutRow, notice_must_wait
+            waited = False
+            while (batch := self._completion_notification_batches.get(key)) and await notice_must_wait(self, batch[0][1]):
+                waited = True
+                await asyncio.sleep(_IN_PROCESS_LANE_RETRY_S)
             entries = self._completion_notification_batches.pop(key, [])
             # Detach before delivery so a completion arriving mid-flight can schedule the next flush.
             if self._completion_notification_batch_tasks.get(key) is current_task:
                 self._completion_notification_batch_tasks.pop(key, None)
+            if waited:  # the turn it waited for may have read the result itself (wait/log)
+                from tools.process_registry import process_registry
+                read = [item for item in entries
+                        if process_registry.is_completion_consumed(str(item[1].get("session_id") or ""))]
+                self._settle_batch_waiters(read, None)
+                entries = [item for item in entries if item not in read]
             if not entries:
                 return
             if getattr(self, 'session_authority', None) is not None:
-                from gateway.session_automation import completion_admission, producer_identity
-                entries_to_deliver = [item for item in entries if completion_admission(self, item[1]) is None]
+                from gateway.session_automation import completion_admitted, producer_identity
+                entries_to_deliver = [item for item in entries if not await completion_admitted(self, item[1])]
                 if not entries_to_deliver:
                     delivered = True
                     return
@@ -1398,9 +1428,20 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 if getattr(self, 'session_authority', None) is not None:
                     candidate_evt = dict(candidate_evt, _automation_identities=[
                         producer_identity(self, evt) for _text, evt, _future in entries_to_deliver])
-                delivered = await self._deliver_completion_notification(synth_text, candidate_evt)
+                try:
+                    delivered = await self._deliver_completion_notification(synth_text, candidate_evt)
+                except TurnEndedWithoutRow:  # fork: WB-1844 — the watchers count it, whoever has the lane now
+                    delivered = False
+                    return
                 if delivered is not None:
                     break
+            if delivered is False and await notice_must_wait(self, entries[0][1]):  # fork: WB-1844
+                # Another turn took the lane first: back into the open batch, no attempt spent.
+                self._completion_notification_batches[key] = [
+                    *entries, *self._completion_notification_batches.pop(key, [])]
+                entries = []
+                self._schedule_completion_flush(key)
+                return
             if delivered is True and len(entries) > 1:
                 self._record_coalesced_completion_siblings([evt for _text, evt, _future in entries])
         except asyncio.CancelledError:
@@ -1474,13 +1515,16 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         )
         future = asyncio.get_running_loop().create_future()
         self._completion_notification_batches.setdefault(key, []).append((synth_text, evt, future))
+        self._schedule_completion_flush(key)
+        return await future
+
+    def _schedule_completion_flush(self, key: tuple[str, ...]) -> None:
+        """One flush task per open batch, kept alive under the gateway's normal lifecycle accounting."""
         if key not in self._completion_notification_batch_tasks:
             task = asyncio.create_task(self._flush_process_completion_batch(key))
             self._completion_notification_batch_tasks[key] = task
-            # Keep the flush alive under the gateway's normal lifecycle accounting.
             self._retain_background_task(task)
             self._track_task_in(self._completion_notification_batch_flush_tasks, task)
-        return await future
 
     def _enrich_async_delegation_routing(self, evt: dict) -> None:
         """Fill platform/chat_id/thread_id/chat_type on an async-delegation event.
@@ -1533,8 +1577,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if not synth_text:
                 continue
             if getattr(self, 'session_authority', None) is not None:
-                from gateway.session_automation import completion_admission
-                if completion_admission(self, evt) is not None:
+                from gateway.session_automation import completion_admitted
+                if await completion_admitted(self, evt):
                     acknowledged = await self._deliver_completion_notification(synth_text, evt) is True or acknowledged
                     continue
             parent = str(evt.get("parent_session_id") or "")
@@ -1674,26 +1718,100 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                         groups.setdefault(self._event_route_key(evt, self._ASYNC_GROUP_KEY_FIELDS), []).append(evt)
                     await self._deliver_async_delegation_groups(groups, _pr)
                 finally:
-                    self._async_notices_in_delivery = []
+                    self._async_notices_in_delivery = self._notices_still_starting()
             await asyncio.sleep(interval)
 
     async def _deliver_async_delegation_groups(self, groups: dict, _pr) -> None:
-        """Deliver each route group as one turn; a refused or failed group goes back on the queue."""
+        """Deliver each route group as one turn; a refused or failed group goes back on the queue.
+
+        fork (WB-1844): a chat without a platform message starts its turn in process. While its lane is
+        busy the group stays queued unclaimed. Once started it is in delivery until the turn's transcript
+        row is written, in its own task, so neither holds up another chat: one pass waits for all its
+        starts together, not for each of them. A chat has one group in delivery at a time: a later one stays
+        queued until that ended, so none overtakes a slow start or admission."""
+        from gateway.notice_in_process import in_process_lane
+        starts: set[asyncio.Task] = set()
         for group in groups.values():
             if any(evt.get("_watch_next_retry_at", 0) > time.monotonic() for evt in group):
                 for evt in group:
                     _pr.completion_queue.put(evt)
                 continue
-            try:
-                delivered = await self._deliver_async_delegation_group(group)
-                if delivered is False:
-                    self._back_off_refused_completions(group)
-                    for evt in group:
-                        _pr.completion_queue.put(evt)
-            except Exception as e:
+            lane_free = await in_process_lane(self, group[0])
+            if lane_free is False or self._chat_in_delivery(group[0]):
                 for evt in group:
                     _pr.completion_queue.put(evt)
-                logger.error("Async delegation injection error: %s", e, exc_info=True)
+                continue
+            task = self._start_async_group(group, _pr)
+            if lane_free:
+                starts.add(task)
+                continue
+            # The FIFO admits in passing. The limit is for a group whose lane check failed and which starts
+            # in process after all: its delivery may then last as long as the turn's setup.
+            await asyncio.wait({task}, timeout=_ADMISSION_LIMIT_S)
+        if starts:
+            await asyncio.wait(starts, timeout=_IN_PROCESS_START_GRACE_S)
+
+    def _start_async_group(self, group: list[dict], _pr) -> asyncio.Task:
+        """Deliver *group* in its own task. Until that ends the watcher counts it as in delivery, and the
+        orphan sweep leaves it alone even when its claims grow older than their lease."""
+        from tools.async_delegation import completion_copy_id, mark_copy_held
+        for evt in group:
+            mark_copy_held(completion_copy_id(evt))
+        task = self._retain_background_task(asyncio.create_task(self._deliver_or_requeue_async_group(group, _pr)))
+        self.__dict__.setdefault("_async_groups_starting", {})[task] = group
+        task.add_done_callback(self._async_group_started)
+        return task
+
+    def _notices_still_starting(self) -> list[dict]:
+        return [evt for group in self.__dict__.get("_async_groups_starting", {}).values() for evt in group]
+
+    def _chat_in_delivery(self, evt: dict) -> bool:
+        """Whether another group of *evt*'s session key is in delivery; events without a key share no chat."""
+        key = str(evt.get("session_key") or "")
+        return bool(key) and any(not task.done() and str(group[0].get("session_key") or "") == key
+                                 for task, group in self.__dict__.get("_async_groups_starting", {}).items())
+
+    def _async_group_started(self, task: asyncio.Task) -> None:
+        """Its group is in a transcript or back on the queue: a restart waiting for idle stops counting it here."""
+        from tools.async_delegation import completion_copy_id, unmark_copy_held
+        group = self.__dict__.get("_async_groups_starting", {}).pop(task, [])
+        for evt in group:
+            unmark_copy_held(completion_copy_id(evt))
+        self._async_notices_in_delivery = [
+            evt for evt in getattr(self, "_async_notices_in_delivery", ()) if not any(evt is done for done in group)]
+
+    async def _deliver_or_requeue_async_group(self, group: list[dict], _pr) -> None:
+        from gateway.notice_in_process import TurnEndedWithoutRow
+        try:
+            try:
+                delivered = await self._deliver_async_delegation_group(group)
+            except TurnEndedWithoutRow:
+                delivered, group = False, self._without_spent_notices(group)
+            if delivered is False:
+                self._back_off_refused_completions(group)
+                for evt in group:
+                    _pr.completion_queue.put(evt)
+        except Exception as e:
+            for evt in group:
+                _pr.completion_queue.put(evt)
+            logger.error("Async delegation injection error: %s", e, exc_info=True)
+
+    @staticmethod
+    def _without_spent_notices(group: list[dict]) -> list[dict]:
+        """Count a turn that ended without a transcript row on every event it carried, and leave out those
+        that used up their attempts. The ledger counts for its own rows; an early notice of one failed task
+        and a completion older than the ledger have none, and would start turns without end."""
+        from tools.async_delegation import _MAX_DELIVERY_ATTEMPTS
+        left = []
+        for evt in group:
+            evt["_turns_without_row"] = turns = int(evt.get("_turns_without_row") or 0) + 1
+            if turns < _MAX_DELIVERY_ATTEMPTS:
+                left.append(evt)
+                continue
+            logger.warning("Async delegation %s%s: %d turns ended without a transcript row; giving it up.",
+                           evt.get("delegation_id") or "<legacy>",
+                           " (early notice of a failed task)" if evt.get("task_failure_notice") else "", turns)
+        return left
 
     @staticmethod
     def _back_off_refused_completions(group: list[dict]) -> None:
@@ -1866,6 +1984,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         silent = notify_mode == "off" and not agent_notify
         last_output_len = 0
         completion_attempts = 0
+        receipt_sent = False
         retry_interval = interval
         while True:
             await asyncio.sleep(retry_interval)
@@ -1900,15 +2019,22 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     # Captured before injection: afterwards the key is busy either way (the injected
                     # turn itself installs the guard).
                     turn_busy = await self._launching_turn_active(platform_name, watcher)
+                    receipt = notify_mode in {"concise", "all", "result"} or (
+                        notify_mode == "error" and session.exit_code not in {0, None})
+                    if turn_busy and receipt and not receipt_sent:
+                        from gateway.notice_in_process import notice_must_wait
+                        if await notice_must_wait(self, completion_evt):  # fork: WB-1844
+                            # Its delivery returns only once that turn ended: the chat hears of it now.
+                            message_text = self._format_process_final_message(session_id, session, "concise")
+                            await self._send_watcher_message(platform_name, chat_id, thread_id, message_text, watcher)
+                            receipt_sent = True
                     delivered = await self._enqueue_process_completion_notification(synth_text, completion_evt)
                     if delivered is not False:
                         # The agent normally reports the result itself, so the chat gets no separate
                         # receipt. While the launching turn is still running the injection only queues a
                         # follow-up, and the chat would stay mute for as long as that turn lasts
                         # (#112033): send the concise receipt now.
-                        if turn_busy and (notify_mode in {"concise", "all", "result"} or (
-                            notify_mode == "error" and session.exit_code not in {0, None}
-                        )):
+                        if turn_busy and receipt and not receipt_sent:
                             message_text = self._format_process_final_message(session_id, session, "concise")
                             await self._send_watcher_message(platform_name, chat_id, thread_id, message_text, watcher)
                         break
@@ -1922,11 +2048,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                         continue
                     if (getattr(self, 'session_authority', None) is not None
                             and self._completion_delivery_identity(completion_evt) is not None):
-                        from gateway.session_automation import completion_admission
+                        from gateway.session_automation import completion_admitted
                         try:
                             # The owning profile's authority, as on the delivery path.
                             async with self._completion_event_scope(completion_evt):
-                                committed = completion_admission(self, completion_evt) is not None
+                                committed = await completion_admitted(self, completion_evt)
                         except Exception:
                             # Failing open sends the notice; a dead watcher would send nothing.
                             logger.debug("Process watcher: admission recheck failed for %s", session_id,

@@ -42,6 +42,26 @@ def completion_admission(runner, event):
     return None
 
 
+async def completion_admitted(runner, event):  # fork: werkbank-chat (WB-1844)
+    """``completion_admission``, or the row of a turn that ran beside the FIFO (``notice_in_process``) and
+    has no admission. The transcript is searched in a thread: it may be long, and this is asked for every
+    completion of every chat."""
+    if completion_admission(runner, event) is not None:
+        return True
+    from gateway import notice_in_process
+    from gateway.session_authorities import active_authority
+    from gateway.session_detached import route_entry
+    authority = active_authority(runner)
+    if authority is None or event.get('type') not in notice_in_process.IN_PROCESS_NOTICE_TYPES:
+        return False
+    entry = route_entry(authority, str(event.get('session_key') or ''))
+    if entry is None:
+        return False
+    import asyncio
+    return await asyncio.to_thread(
+        notice_in_process.notice_in_transcript, authority.db, entry.session_id, producer_identity(runner, event))
+
+
 async def deliver_heartbeat(runner, event):
     """Prepare, format and admit one liveness tick as one critical section with a completion's
     admit-and-withdraw (``admit_process_notice``): a completion that lands while this tick is on its
@@ -316,7 +336,8 @@ def _process_completed(runner, authority, owner, event):
         descriptor = row['payload'].get('local_automation_v1') or row['payload'].get('native_text_v1', {}).get('automation', {})
         if identity in (descriptor.get('identities') or ()):
             return True
-    return False
+    from gateway.notice_in_process import notice_in_transcript  # fork: WB-1844 — it ran beside the FIFO
+    return notice_in_transcript(authority.db, owner, identity)
 
 
 def _identities(raws):
@@ -596,6 +617,48 @@ def wake_route_envelope(authority, entry, requester_user_id=None):
     return None
 
 
+class MissingRouteEnvelope(RuntimeStoreError):  # fork: werkbank-chat (WB-1844)
+    """The one ``not_found`` that says the chat never held a platform message. Its reason stays
+    ``not_found``; only a caller with another way in (``notice_in_process``) tells the class apart."""
+
+    def __init__(self):
+        super().__init__('not_found', field='provenance', detail='no platform message was committed on this chat')
+
+
+def lacks_platform_message(authority, entry, requester_user_id=None):  # fork: werkbank-chat (WB-1844)
+    return (wake_route_envelope(authority, entry, requester_user_id) is None
+            and _never_held_a_platform_message(authority, entry, requester_user_id))
+
+
+def _never_held_a_platform_message(authority, entry, requester_user_id):
+    """Why ``wake_route_envelope`` found nothing: True only when neither this conversation nor one its route
+    was reset from holds any person's envelope. One of another sender, or without provenance, is a refusal.
+    So is a shared route's wake not named for the user of its stored origin: that origin is all an
+    in-process turn could run as."""
+    from gateway.session import is_shared_multi_user_session
+    config = getattr(getattr(authority.runner, 'session_store', None), 'config', None)
+    origin = entry.origin
+    if origin is None or (is_shared_multi_user_session(
+            origin, group_sessions_per_user=getattr(config, 'group_sessions_per_user', True),
+            thread_sessions_per_user=getattr(config, 'thread_sessions_per_user', False))
+            and (not requester_user_id or str(requester_user_id) != str(origin.user_id or ''))):
+        return False
+    current = authority.logical_owner(entry.session_id)
+    seen = {entry.session_id, current}
+    for _ in range(_MAX_RESET_ANCESTORS):
+        for row in list_session_admissions(authority.db, session_id=current, pending_only=False):
+            envelope = row['payload'].get('native_text_v1')
+            if envelope and 'automation' not in envelope:
+                return False
+        parent = _reset_predecessor(authority.db, current, seen)
+        parent = authority.logical_owner(parent) if parent is not None else None
+        if parent is None or parent in seen:
+            return True
+        seen.add(parent)
+        current = parent
+    return False
+
+
 def snapshot_automation(authority, adapter, event, identity):
     runner = authority.runner
     if (not event.internal or event.message_type != MessageType.TEXT or event.is_command()
@@ -616,6 +679,8 @@ def snapshot_automation(authority, adapter, event, identity):
     owner = authority.logical_owner(entry.session_id)
     envelope = wake_route_envelope(authority, entry, event.metadata.get('requester_user_id'))
     if envelope is None:
+        if _never_held_a_platform_message(authority, entry, event.metadata.get('requester_user_id')):
+            raise MissingRouteEnvelope()  # fork: werkbank-chat (WB-1844)
         raise RuntimeStoreError('not_found')
     # Persisted origins deliberately omit relay trust. Borrow only an exact
     # committed source's private proof, revalidated against the live connector.
