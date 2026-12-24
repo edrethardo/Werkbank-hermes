@@ -930,7 +930,7 @@ async def move_route_wakes(runner, session_key, old_session_id):
             except RuntimeStoreError:
                 continue  # claimed meanwhile: it runs where it is
             from gateway import session_events
-            session_events.user_dropped(session_key, None, automation['plugin']['id'], 'reset',
+            session_events.user_dropped(session_key, None, _descriptor(row['payload'])['plugin']['id'], 'reset',
                                         session_id=entry.session_id, notice_id=notice_id)
             continue
         identity = json.loads(row['request_id']) if automation and row['request_id'].startswith('[') else None

@@ -186,13 +186,15 @@ listeners that do not know the type ignore it.
   The token is random per notice and never part of the text; `[` and `]` in the name become `(` `)`.
   In a chat without a platform message it shares the in-process lane with finished subagents (WB-1844):
   one turn at a time, notices among themselves in order. A start that fails there is tried again, three
-  times in all; after that, and when the gateway stops while the notice waits, the text is written to
-  disk and is a system row of the session after the next gateway start (it starts no turn then).
+  times in all, and with the session cap reached it waits at most 60 s; after that it is dropped (below).
+  When the gateway stops while the notice waits, the text is written to disk instead and is a system row of
+  the session after the next gateway start (it starts no turn then, and is not reported as dropped).
   **Literal:** the notice goes in with its `notice_id` (`inject_message(notice_id=…)`), and the core
   resolves nothing in such a text: no `@file:`, `@folder:`, `@url:`, `@diff`, `@staged`, `@git:` and no
   plugin prefix, so nothing lands behind the frame. It is no command, loads no skill and has no attachments.
   A core without that parameter gets no notice (`503`).
-  **Dropped:** a notice that will never run (`/new` while it waited, or a refusal after the `200`) is a
+  **Dropped:** a notice that will never run (`/new` while it waited, three failed starts, `session_limit`:
+  60 s at the session cap, or a refusal after the `200`) is a
   `user.dropped` event with `notice_id` in the payload and no `id` (it is no message of the owner). Its id
   is free again and stands in `dropped_notices` of `kurz` and `snapshot` (ids, oldest first, at most 50,
   14 days, across a restart) until the same id is sent again. Not seen: a turn that began and ended before

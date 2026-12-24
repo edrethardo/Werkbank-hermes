@@ -664,6 +664,7 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
     """Pass 3: merge consecutive plain-text user messages (no user input lost)."""
     from agent.context_compressor import _DB_PERSISTED_MARKER, split_user_originated_turn
     from agent.conversation_compression_archive import MERGED_DURABLE_ROWS
+    from agent.message_metadata import is_plugin_notice
     from hermes_state import SessionDB
 
     def _plain_text(content: Any) -> bool:
@@ -686,6 +687,8 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             # row keeps observed=True, so replay would fold the addressed text into the group context (#154180).
             and _plain_text(prev.get("content", "")) and _plain_text(msg.get("content", ""))
             and bool(prev.get("observed")) == bool(msg.get("observed"))
+            # fork: WB-1845 — a plugin's notice never becomes part of the owner's row (the request copy joins them)
+            and is_plugin_notice(prev) == is_plugin_notice(msg)
         ):
             prev_content, new_content = prev.get("content", ""), msg.get("content", "")
             merged_content = (

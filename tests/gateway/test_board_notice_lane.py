@@ -129,8 +129,9 @@ async def test_a_notice_whose_start_fails_is_started_again_and_runs_once(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_a_notice_whose_starts_all_fail_is_kept_for_the_next_gateway_start(monkeypatch, quick_retries):
-    """Not lost, not run, and never shown as the owner's words: the board was already told ``accepted``."""
+async def test_a_line_without_any_id_whose_starts_all_fail_is_kept_for_the_next_gateway_start(monkeypatch, quick_retries):
+    """No id, so no drop could name it to its plugin: not lost, not run, never shown as the owner's words.
+    (A board notice has its ``notice_id`` and is dropped: ``test_board_notice_literal``.)"""
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
     from gateway.shutdown_flush import _get_flush_dir, recover_gateway_pending
@@ -195,6 +196,18 @@ async def test_a_notice_waits_at_the_session_cap(monkeypatch, quick_retries):
     full[0] = None
     assert await asyncio.wait_for(notice, 15) is True
     await _finished(gw, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_line_without_any_id_at_a_lasting_session_cap_is_kept_and_frees_the_chat(monkeypatch, quick_retries):
+    from gateway import run_plugin_injection
+    from gateway.shutdown_flush import _get_flush_dir
+    monkeypatch.setattr(run_plugin_injection, "_CAP_WAIT_LIMIT_S", 0.5, raising=False)
+    gw = await _chat(monkeypatch)
+    monkeypatch.setattr(gw.runner, "_active_session_limit_message", lambda _route: "full")
+    assert await asyncio.wait_for(_notice(gw), 5) is False
+    assert gw.entered == [] and not gw.runner._accepted_plugin_messages
+    assert len(list(_get_flush_dir().glob("*.json"))) == 1
 
 
 @pytest.mark.asyncio

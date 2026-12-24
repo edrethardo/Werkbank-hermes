@@ -31,8 +31,9 @@ _PLUGIN_PRODUCER = "plugin"
 # fork: werkbank-chat (WB-1801) — ``_run_in_process_plugin_turn``: re-check of a busy lane (the drain's own
 # classic-slot retry interval), and of a started turn's claim of the running slot; how long that start may take.
 _LANE_RETRY_S, _SLOT_POLL_S, _START_LIMIT_S = 0.25, 0.02, 120.0
-# fork: WB-1845 — starts of a message nobody can send again (no client id), and the pause between two
-_START_ATTEMPTS, _START_RETRY_S = 3, 2.0
+# fork: WB-1845 — starts of a message nobody can send again (no client id), and the pause between two; how
+# long it may wait at the session cap, where it holds back the chat's later plugin messages
+_START_ATTEMPTS, _START_RETRY_S, _CAP_WAIT_LIMIT_S = 3, 2.0, 60.0
 _ACCEPTED_SEQ = itertools.count()
 
 
@@ -55,7 +56,7 @@ class _AcceptedMessage:  # fork: werkbank-chat (WB-1801)
     reset: bool = False         # /new came during that hand-over
     announced: bool = False
     drop_reason: str = "not_routed"
-    keep: bool = False          # WB-1845: its starts failed and nobody can send it again: spooled, not dropped
+    keep: bool = False          # WB-1845: given up, and without any id no drop could name it: spooled
 
 
 def _plugin_admission(row) -> bool:
@@ -701,19 +702,33 @@ class GatewayPluginInjectionMixin:
         behind it. A /stop leaves it waiting, a /new drops it (``_drop_accepted_for_reset``).
 
         WB-1845: a failed start is told to the sender by its client id (``user.dropped``), who sends it
-        again. A message without one (a board notice) has no such sender: it is started again here, at most
-        ``_START_ATTEMPTS`` times, then kept for the next gateway start. A start that lost the lane to
-        somebody else does not count, and at the session cap it waits instead of being refused."""
+        again. A message without one has no such sender: it is started again here, at most
+        ``_START_ATTEMPTS`` times. A start that lost the lane to somebody else does not count, and at the
+        session cap it waits, at most ``_CAP_WAIT_LIMIT_S``, instead of being refused. Given up, a board
+        notice is dropped by its ``notice_id`` (the board opens its request again), a line without any id is
+        kept for the next gateway start; never both."""
         import copy
         from gateway.session_automation import wake_route_envelope
         from gateway.session_events import taken_by_gateway
         session_key, plugin_id = accepted.session_key, accepted.plugin_id
-        resendable = bool(accepted.client_message_id)
+        resendable, clock = bool(accepted.client_message_id), asyncio.get_running_loop().time
+
+        def lane_free():
+            return self._in_process_lane_open(authority, adapter, session_key)
+
+        def at_cap():
+            return not resendable and self._active_session_limit_message(session_key) is not None
 
         def lane_open():
-            return (self._in_process_lane_open(authority, adapter, session_key)
-                    and (resendable or self._active_session_limit_message(session_key) is None))
+            return lane_free() and not at_cap()
+
+        def give_up(why):
+            accepted.keep = not accepted.notice_id
+            logger.warning("Plugin message injection given up: %s (%s): plugin=%s session=%s", why,
+                           accepted.drop_reason, plugin_id, session_key)
+            return False
         started, failed = None, 0  # the event of the last failed start, how many of them count
+        capped_since = None  # since then nothing but the session cap has held it back
         while True:
             if accepted.reset or not self._is_accepted(accepted) or not self._plugin_injection_accepting():
                 return False
@@ -732,13 +747,18 @@ class GatewayPluginInjectionMixin:
                     and lane_open()):
                 if self._is_accepted(accepted):
                     self._announce_accepted(accepted)
+                    if not (lane_free() and at_cap()):
+                        capped_since = None
+                    elif capped_since is None:
+                        capped_since = clock()
+                    elif clock() - capped_since >= _CAP_WAIT_LIMIT_S and not accepted.reset:
+                        accepted.drop_reason = "session_limit"
+                        return give_up("the session cap stayed reached")
                 await asyncio.sleep(_LANE_RETRY_S)
                 continue
+            capped_since = None
             if failed >= _START_ATTEMPTS:
-                accepted.keep = True
-                logger.warning("Plugin message injection: %d starts failed (%s), kept for the next gateway start: "
-                               "plugin=%s session=%s", failed, accepted.drop_reason, plugin_id, session_key)
-                return False
+                return give_up(f"{failed} starts failed")
             started = copy.copy(event)  # a failed start leaves its marks on its own copy
             started.metadata = {**event.metadata, "gateway_session_id": entry.session_id}
             accepted.handing_over = True

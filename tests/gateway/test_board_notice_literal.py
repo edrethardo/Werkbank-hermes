@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.gateway.test_board_notice_lane import _failing_starts, quick_retries  # noqa: F401
 from tests.gateway.test_notice_without_platform_message import _chat
 from tests.waiting import async_wait_until
 
@@ -43,7 +44,7 @@ class _Context:
 
 @pytest.fixture
 def board(tmp_path):
-    """``board(gw)`` → ``post(kind=…, text=…, notice_id=…)``: the endpoint as the board calls it."""
+    """``board(gw)`` → ``.post(kind=…, text=…, notice_id=…)``: the endpoint as the board calls it."""
     from tests.plugins.platforms.werkbank import werkbank_testkit as kit
     servers = []
 
@@ -58,7 +59,13 @@ def board(tmp_path):
         async def post(kind="subchat_handover", text="Fertig.", notice_id="uebergabe-1", name="Demos"):
             return await asyncio.to_thread(kit.call, srv.port, "POST", kit.session_path("notice", key=gw.key), srv.key,
                                            {"notice_id": notice_id, "kind": kind, "subchat": SC, "name": name, "text": text})
-        return post
+
+        async def lost():
+            """``dropped_notices`` as the board's chat list reads it."""
+            status, body = await asyncio.to_thread(kit.call, srv.port, "GET", kit.session_path("kurz", key=gw.key), srv.key)
+            assert status == 200, body
+            return body["dropped_notices"]
+        return SimpleNamespace(post=post, lost=lost, buffers=srv.buffers)
     (tmp_path / "plugin").mkdir()
     yield start
     for srv in servers:
@@ -127,7 +134,7 @@ async def test_no_reference_in_a_notice_is_resolved(monkeypatch, board, workspac
     before = lane == "fifo"
     if before:
         await _human_first(gw)
-    post = board(gw)
+    post = board(gw).post
     text = "Bericht\n" + "\n".join(REFERENCES)
     assert (await post(kind=kind, text=text, name="@file:notiz.txt"))[0] == 200
     await _turns(gw, 1 + before)
@@ -243,3 +250,91 @@ async def test_new_names_the_waiting_notice_it_drops(monkeypatch, dropped, lane)
     await asyncio.sleep(0.4)
     assert "[Werkbank · Übergabe]" not in gw.done
     assert dropped() == [(None, PLUGIN, {"client_message_id": None, "notice_id": "uebergabe-1", "reason": "reset"})]
+
+
+def _lost(reason):
+    return (None, PLUGIN, {"client_message_id": None, "notice_id": "uebergabe-1", "reason": reason})
+
+
+def _spooled():
+    from gateway.shutdown_flush import _get_flush_dir
+    return list(_get_flush_dir().glob("*.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind, reason", [("ends", "not_started"), ("hangs", "start_timeout"), ("raises", "error")])
+async def test_a_notice_whose_starts_all_fail_is_named_to_the_board_and_not_kept(  # noqa: F811
+        monkeypatch, board, dropped, quick_retries, kind, reason):
+    """The board opens its request again, so nothing may lie on disk as well; the same id sent again runs once."""
+    from gateway import session_events
+    from hermes_cli.plugins import get_plugin_manager
+    gw = await _chat(monkeypatch)
+    starts = _failing_starts(gw, monkeypatch, kind, 3)
+    page = board(gw)
+    get_plugin_manager()._hooks[session_events.HOOK].append(lambda event, **_kw: page.buffers.on_event(event))
+    assert (await page.post())[0] == 200
+    await async_wait_until(lambda: len(starts) == 3 and not gw.runner._accepted_plugin_messages, timeout=15,
+                           what="three failed starts")
+    assert dropped() == [_lost(reason)] and _spooled() == [] and gw.entered == []
+    assert await page.lost() == ["uebergabe-1"]
+
+    assert (await page.post())[0] == 200
+    await _turns(gw, 1)
+    await asyncio.sleep(0.6)
+    assert len(gw.entered) == 1 and len(starts) == 4 and _spooled() == []
+    assert dropped() == [_lost(reason)] and await page.lost() == []
+
+
+@pytest.mark.asyncio
+async def test_a_notice_waiting_when_the_gateway_stops_is_kept_and_not_named(monkeypatch, dropped, quick_retries):  # noqa: F811
+    """Never both: what the next start shows in the chat is not reported lost."""
+    gw = await _chat(monkeypatch)
+    starts = _failing_starts(gw, monkeypatch, "raises", 99)
+    notice = asyncio.create_task(gw.runner._dispatch_plugin_message_injection(
+        session_key=gw.key, content="[Werkbank · Übergabe]", plugin_id=PLUGIN, notice_id="uebergabe-1"))
+    await async_wait_until(lambda: starts, what="the first start")
+    gw.runner._draining = True
+    assert await asyncio.wait_for(notice, 15) is False
+    assert dropped() == [] and len(_spooled()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_notice_at_a_lasting_session_cap_is_dropped_and_frees_the_owners_message(monkeypatch, dropped):
+    """It holds the chat's order while it waits: the owner's own message must not wait behind it for good."""
+    from gateway import run_plugin_injection
+    monkeypatch.setattr(run_plugin_injection, "_CAP_WAIT_LIMIT_S", 0.5, raising=False)
+    gw = await _chat(monkeypatch)
+    monkeypatch.setattr(gw.runner, "_active_session_limit_message", lambda _route: "full")
+    notice = asyncio.create_task(gw.runner._dispatch_plugin_message_injection(
+        session_key=gw.key, content="[Werkbank · Übergabe]", plugin_id=PLUGIN, notice_id="uebergabe-1"))
+    await asyncio.sleep(0.1)
+    owner = gw.board("Owner")
+    assert await asyncio.wait_for(notice, 5) is False
+    assert await asyncio.wait_for(owner, 5) is False  # its turn came, and the cap refused it as before
+    assert [(id_, payload["reason"]) for id_, _origin, payload in dropped()] == [
+        (None, "session_limit"), ("wb-Owner", "not_started")]
+    assert _spooled() == [] and gw.entered == []
+
+
+@pytest.mark.asyncio
+async def test_new_names_a_notice_admitted_as_a_local_sessions_input(monkeypatch, dropped):
+    """The row of a local session keeps its plugin in ``local_automation_v1``, not in ``native_text_v1``."""
+    from gateway.session_automation import move_route_wakes
+    from hermes_state_runtime import admit_session_input, list_session_admissions
+    gw = await _chat(monkeypatch)
+    gw.turn_gates["Mensch"] = asyncio.Event()
+    await gw.human("Mensch")
+    await async_wait_until(lambda: gw.started == [("Mensch", True)], what="the turn the notice waits behind")
+    owner, identity = gw.authority.logical_owner(gw.sid), '["plugin","x"]'
+    admit_session_input(gw.authority.db, epoch=gw.authority.epoch, principal_id="automation:" + gw.key,
+                        session_id=owner, request_id=identity, payload={
+                            "text": "[Werkbank · Übergabe]", "local_automation_v1": {
+                                "identity": identity, "owner": owner, "target": owner, "route": gw.key,
+                                "plugin": {"id": PLUGIN, "notice_id": "uebergabe-1"}}})
+    await gw.runner.async_session_store.reset_session(gw.key)
+    await move_route_wakes(gw.runner, gw.key, gw.sid)
+    assert dropped() == [_lost("reset")]
+    rows = list_session_admissions(gw.authority.db, session_id=owner)
+    assert [row["payload"]["text"] for row in rows if row["status"] == "queued"] == []
+    gw.turn_gates["Mensch"].set()
+    await _turns(gw, 1)
